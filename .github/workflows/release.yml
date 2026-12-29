@@ -82,4 +82,4 @@ jobs:
       - name: Publish archives
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/*.tar.gz* --repo "${{ github.repository }}" --verify-tag --notes 'Download the archive for your platform and its matching checksum. See the [installation and upgrade guide](https://github.com/momics/git-peer/blob/main/docs/installation.md) for verified downloads and migration from v0.1.0. Existing hosts must confirm each registered checkout with `git peer repo pin <name>` before resuming sharing.'
+        run: gh release create "${{ github.ref_name }}" dist/*.tar.gz* --repo "${{ github.repository }}" --verify-tag --notes 'Run `git peer upgrade` if you already have v0.1.2 or later. For a first install or an upgrade from v0.1.1, use the [installer](https://github.com/momics/git-peer#install) once. See the [upgrade guide](https://github.com/momics/git-peer/blob/main/docs/installation.md) for verified downloads and migration from v0.1.0.'

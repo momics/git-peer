@@ -1,6 +1,7 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -124,6 +125,64 @@ impl Manager {
                 Ok(if failure { "failed" } else { "inactive" }.into())
             }
         }
+    }
+
+    fn managed_executable(&self, listener: u32) -> Result<Option<PathBuf>> {
+        let program = match self {
+            Self::Systemd { .. } => {
+                let output = Self::systemctl(&["show", UNIT, "--property=MainPID", "--value"])?;
+                let pid = checked(output, "read the git-peer service PID")?;
+                if pid.trim().parse::<u32>().ok() != Some(listener) {
+                    return Ok(None);
+                }
+                // argv retains the installed path after the running executable is replaced.
+                let args = fs::read(format!("/proc/{listener}/cmdline"))?;
+                let mut args = args.split(|byte| *byte == 0);
+                let program = args.next().unwrap_or_default();
+                if args.next() != Some(b"serve".as_slice()) {
+                    return Ok(None);
+                }
+                PathBuf::from(std::ffi::OsStr::from_bytes(program))
+            }
+            Self::Launchd { domain, .. } => {
+                let output = Self::launchctl(&["print", &format!("{domain}/{LABEL}")])?;
+                if !output.status.success() {
+                    return Ok(None);
+                }
+                let description = checked(output, "read the git-peer launch agent")?;
+                let property = |name| {
+                    description
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix(name))
+                };
+                if property("state = ") != Some("running")
+                    || property("pid = ").and_then(|pid| pid.parse().ok()) != Some(listener)
+                {
+                    return Ok(None);
+                }
+                let Some(program) = property("program = ").or_else(|| {
+                    // launchd may expose only the argument list when Program is omitted.
+                    let mut lines = description.lines().map(str::trim);
+                    lines.find(|line| *line == "arguments = {")?;
+                    lines.next()
+                }) else {
+                    return Ok(None);
+                };
+                PathBuf::from(program)
+            }
+        };
+        Ok(Some(program))
+    }
+
+    fn restart(&self) -> Result<()> {
+        let output = match self {
+            Self::Systemd { .. } => Self::systemctl(&["try-restart", UNIT])?,
+            Self::Launchd { domain, .. } => {
+                Self::launchctl(&["kickstart", "-k", &format!("{domain}/{LABEL}")])?
+            }
+        };
+        checked(output, "restart git-peer")?;
+        Ok(())
     }
 
     fn start(&self, enable: bool) -> Result<()> {
@@ -280,21 +339,7 @@ pub async fn run(action: &str) -> Result<()> {
             } else {
                 manager.start(action == "install")?;
             }
-            let started = Instant::now();
-            loop {
-                if let Ok(state) = readiness().await {
-                    return print_ready(state);
-                }
-                let state = manager.state()?;
-                let elapsed = started.elapsed();
-                if state == "failed"
-                    || (state == "inactive" && elapsed >= Duration::from_secs(1))
-                    || elapsed >= READY_TIMEOUT
-                {
-                    return Err(manager.wait_error("git-peer service did not become ready"));
-                }
-                sleep(Duration::from_millis(250)).await;
-            }
+            return print_ready(wait_ready(&manager, None).await?);
         }
         "stop" | "uninstall" => {
             manager.stop(action == "uninstall")?;
@@ -307,6 +352,95 @@ pub async fn run(action: &str) -> Result<()> {
         _ => bail!("unknown service operation {action}"),
     }
     Ok(())
+}
+
+pub async fn restart_after_upgrade(executable: &Path) -> Result<()> {
+    restart_installed_service(executable).await.context(
+        "the upgrade is installed. Check `git peer status`, then use `git peer stop` and `git peer start` to recover the managed service",
+    )
+}
+
+async fn restart_installed_service(executable: &Path) -> Result<()> {
+    let listener = match listener_status().await {
+        Ok((Some(pid), _)) => pid,
+        Ok((None, _)) => {
+            eprintln!(
+                "The listener is still running. Restart it manually to use the upgraded version."
+            );
+            return Ok(());
+        }
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                )
+            }) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let manager = match Manager::new() {
+        Ok(manager) => manager,
+        Err(_) => {
+            eprintln!(
+                "The listener is still running. Restart it manually to use the upgraded version."
+            );
+            return Ok(());
+        }
+    };
+    let Some(managed) = manager.managed_executable(listener)? else {
+        eprintln!(
+            "The listener is still running. Restart it manually to use the upgraded version."
+        );
+        return Ok(());
+    };
+    if managed.canonicalize().ok().as_ref() != Some(&executable.canonicalize()?) {
+        eprintln!("The listener uses another executable. Restart it manually if needed.");
+        return Ok(());
+    }
+    let _lock = manager.lock()?;
+    if !matches!(listener_status().await, Ok((Some(pid), _)) if pid == listener)
+        || manager.managed_executable(listener)?.as_ref() != Some(&managed)
+    {
+        return Ok(());
+    }
+    manager.restart()?;
+    print_ready(wait_ready(&manager, Some(listener)).await?)
+}
+
+async fn listener_status() -> Result<(Option<u32>, net::Readiness)> {
+    timeout(Duration::from_secs(2), net::listener_status())
+        .await
+        .context("wait for git-peer readiness")?
+}
+
+async fn wait_ready(manager: &Manager, previous_pid: Option<u32>) -> Result<net::Readiness> {
+    let started = Instant::now();
+    loop {
+        if let Ok((pid, state)) = listener_status().await {
+            if let Some(previous_pid) = previous_pid {
+                if let Some(pid) = pid
+                    && pid != previous_pid
+                    && manager.managed_executable(pid)?.is_some()
+                {
+                    return Ok(state);
+                }
+            } else {
+                return Ok(state);
+            }
+        }
+        let state = manager.state()?;
+        let elapsed = started.elapsed();
+        if state == "failed"
+            || (state == "inactive" && elapsed >= Duration::from_secs(1))
+            || elapsed >= READY_TIMEOUT
+        {
+            return Err(manager.wait_error("git-peer service did not become ready"));
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
 }
 
 async fn readiness() -> Result<net::Readiness> {

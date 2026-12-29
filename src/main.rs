@@ -1,6 +1,7 @@
 mod config;
 mod net;
 mod service;
+mod upgrade;
 
 use std::env;
 use std::ffi::OsStr;
@@ -67,6 +68,15 @@ enum Action {
     Install,
     /// Stop and unregister the per-user service
     Uninstall,
+    /// Check for or install the latest release
+    Upgrade {
+        /// Report whether a newer release exists
+        #[arg(long)]
+        check: bool,
+        /// Require a GitHub build attestation for the release archive
+        #[arg(long, conflicts_with = "check")]
+        verify: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -544,6 +554,7 @@ async fn run() -> Result<()> {
         Action::Status => service::run("status").await?,
         Action::Install => service::run("install").await?,
         Action::Uninstall => service::run("uninstall").await?,
+        Action::Upgrade { check, verify } => upgrade::run(check, verify).await?,
     }
     Ok(())
 }

@@ -274,14 +274,24 @@ async fn connect(key: EndpointId, request: Request) -> Result<Tunnel> {
 }
 
 pub async fn readiness() -> Result<Readiness> {
+    Ok(listener_status().await?.1)
+}
+
+pub async fn listener_status() -> Result<(Option<u32>, Readiness)> {
     timeout(HEADER_TIMEOUT, async {
         let mut socket = UnixStream::connect(socket_path()?).await?;
+        let pid = socket
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| pid.try_into().ok());
         write_frame(&mut socket, &LocalRequest::Status).await?;
-        match read_frame(&mut socket, RESPONSE_LIMIT).await? {
-            Reply::Status { key, repositories } => Ok(Readiness::Ready { key, repositories }),
-            Reply::Failed(message) => Ok(Readiness::ConfigurationError(message)),
+        let state = match read_frame(&mut socket, RESPONSE_LIMIT).await? {
+            Reply::Status { key, repositories } => Readiness::Ready { key, repositories },
+            Reply::Failed(message) => Readiness::ConfigurationError(message),
             _ => bail!("invalid local service response"),
-        }
+        };
+        Ok((pid, state))
     })
     .await
     .context("timed out waiting for local git peer service")?

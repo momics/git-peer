@@ -8,6 +8,13 @@ usage() {
 }
 
 verify=false
+stage=
+if [ "${1:-}" = --stage ]; then
+    [ "$#" -ge 3 ] || usage
+    stage=$2
+    case "$stage" in /*) ;; *) usage ;; esac
+    shift 2
+fi
 if [ "${1:-}" = --verify ]; then
     verify=true
     shift
@@ -25,7 +32,7 @@ if [ "$#" -eq 1 ]; then
     esac
     base="$base/download/$version"
 else
-    [ "$verify" = false ] || usage
+    [ "$verify" = false ] && [ -z "$stage" ] || usage
     base="$base/latest/download"
 fi
 
@@ -45,20 +52,30 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 archive="git-peer-$target.tar.gz"
-curl -fsSL "$base/$archive" -o "$archive" || {
+curl -q --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 \
+    -fsSL "$base/$archive" -o "$archive" || {
     echo 'Archive unavailable. See https://github.com/momics/git-peer#install for the source install.' >&2
     exit 1
 }
-curl -fsSL "$base/$archive.sha256" -o "$archive.sha256"
+curl -q --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 \
+    -fsSL "$base/$archive.sha256" -o "$archive.sha256"
 if command -v sha256sum >/dev/null; then
-    sha256sum -c "$archive.sha256"
+    checksum=$(sha256sum "$archive")
 else
-    shasum -a 256 -c "$archive.sha256"
+    checksum=$(shasum -a 256 "$archive")
+fi
+if [ "$checksum" != "$(cat "$archive.sha256")" ]; then
+    echo 'Release archive checksum verification failed.' >&2
+    exit 1
 fi
 if [ "$verify" = true ]; then
     gh attestation verify "$archive" --repo "$repo" \
         --signer-workflow "$repo/.github/workflows/release.yml" \
         --source-ref "refs/tags/$version"
 fi
-tar -xzf "$archive"
-"./git-peer-$target/install.sh"
+if [ -n "$stage" ]; then
+    tar -xOzf "$archive" "git-peer-$target/git-peer" > "$stage"
+else
+    tar -xzf "$archive"
+    "./git-peer-$target/install.sh"
+fi
