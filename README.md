@@ -77,7 +77,6 @@ Use `git peer config path` to locate the [TOML configuration](BRIEF.md#configura
 | `~/.config/git-peer/config.toml` | Peer labels, registered paths and public keys granted read access |
 | `~/.local/share/git-peer/identity.key` | Private endpoint key, owner-only. Never share this file. |
 
-See the [security review](docs/security-review.md) for deployment assumptions and remaining limits.
 
 ## License
 
