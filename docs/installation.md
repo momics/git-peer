@@ -115,8 +115,14 @@ without loading your shell startup file. Set any custom `XDG_CONFIG_HOME` and
 `XDG_DATA_HOME` before first starting the service and keep them set when using
 Git Peer. To change the service paths, uninstall it before registering again.
 
-The default configuration file is `~/.config/git-peer/config.toml`. Use
-`git peer config path` to see the resolved path. The default private key is in
+Run `git peer config path` to locate your configuration. The default is
+`~/.config/git-peer/config.toml`. On macOS, if the default config root is
+unwritable, `XDG_CONFIG_HOME` is unset and no Git Peer directory exists there, Git Peer can use
+`~/Library/Application Support/git-peer/config.toml`. An explicit absolute
+`XDG_CONFIG_HOME` takes precedence. If both directories exist, the CLI defaults
+to the one under `~/.config` while an installed service keeps its original path.
+Set `XDG_CONFIG_HOME` explicitly when moving the configuration and re-register
+the service to use the same path. The default private key is in
 `~/.local/share/git-peer/identity.key`. If startup fails, Git Peer reports recent
 service logs when available. Logs are available through
 `journalctl --user -u git-peer.service` on Linux and at

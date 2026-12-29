@@ -174,7 +174,57 @@ fn xdg_dir(variable: &str, fallback: &str) -> Result<PathBuf> {
 }
 
 pub fn config_dir() -> Result<PathBuf> {
-    xdg_dir("XDG_CONFIG_HOME", ".config")
+    let dir = xdg_dir("XDG_CONFIG_HOME", ".config")?;
+    #[cfg(target_os = "macos")]
+    if env::var_os("XDG_CONFIG_HOME").is_none() {
+        return macos_config_dir(dir);
+    }
+    Ok(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_config_dir(default: PathBuf) -> Result<PathBuf> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    // A symlink or an inaccessible path may represent an existing policy.
+    if !matches!(fs::symlink_metadata(&default), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(default);
+    }
+
+    let root = default
+        .parent()
+        .context("missing default configuration root")?;
+    let home = root.parent().context("missing home directory")?;
+    let fallback = home.join("Library/Application Support/git-peer");
+    if !matches!(fs::symlink_metadata(&fallback), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(fallback);
+    }
+
+    if fs::metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
+        let path = CString::new(root.as_os_str().as_bytes())?;
+        // SAFETY: path is a NUL-terminated string valid for the duration of the call.
+        let result = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        };
+        if result == -1
+            && matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EACCES | libc::EROFS)
+            )
+        {
+            return Ok(fallback);
+        }
+    }
+
+    Ok(default)
 }
 
 pub fn config_path() -> Result<PathBuf> {
@@ -406,5 +456,48 @@ pub fn secret() -> Result<SecretKey> {
             Ok(key)
         }
         Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn macos_keeps_the_default_when_available_and_reuses_an_existing_fallback() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join(".config");
+        let default = root.join("git-peer");
+        let fallback = home.path().join("Library/Application Support/git-peer");
+        assert_eq!(macos_config_dir(default.clone())?, default);
+        fs::create_dir(&root)?;
+        assert_eq!(macos_config_dir(default.clone())?, default);
+        fs::create_dir_all(&fallback)?;
+        assert_eq!(macos_config_dir(default.clone())?, fallback);
+        fs::create_dir(&default)?;
+        assert_eq!(macos_config_dir(default.clone())?, default);
+        fs::remove_dir(&default)?;
+        symlink(root.join("missing"), &default)?;
+        assert_eq!(macos_config_dir(default.clone())?, default);
+        Ok(())
+    }
+
+    #[test]
+    fn macos_falls_back_when_default_parent_cannot_be_written() -> Result<()> {
+        // Root may write to a directory regardless of the owner-write bit.
+        if owned(&fs::metadata("/")?) {
+            return Ok(());
+        }
+        let home = tempfile::tempdir()?;
+        let root = home.path().join(".config");
+        fs::DirBuilder::new().mode(0o555).create(&root)?;
+        let result = macos_config_dir(root.join("git-peer"));
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(
+            result?,
+            home.path().join("Library/Application Support/git-peer")
+        );
+        Ok(())
     }
 }
