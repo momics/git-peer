@@ -101,25 +101,6 @@ pub fn trusted_git() -> Result<PathBuf> {
     Ok(path)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn peer_request_budget_is_independent_and_reusable() {
-        let limits = PeerLimits::default();
-        let alice = iroh::SecretKey::generate().public();
-        let bob = iroh::SecretKey::generate().public();
-        let permits: Vec<_> = (0..MAX_REQUESTS_PER_PEER)
-            .map(|_| limits.try_acquire(alice).unwrap())
-            .collect();
-        assert!(limits.try_acquire(alice).is_none());
-        assert!(limits.try_acquire(bob).is_some());
-        drop(permits);
-        assert!(limits.try_acquire(alice).is_some());
-    }
-}
-
 #[derive(Debug)]
 struct InboundAuthorization;
 
@@ -700,4 +681,23 @@ pub async fn helper(url: &str) -> Result<()> {
     }
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_request_budget_is_independent_and_reusable() {
+        let limits = PeerLimits::default();
+        let alice = iroh::SecretKey::generate().public();
+        let bob = iroh::SecretKey::generate().public();
+        let permits: Vec<_> = (0..MAX_REQUESTS_PER_PEER)
+            .map(|_| limits.try_acquire(alice).unwrap())
+            .collect();
+        assert!(limits.try_acquire(alice).is_none());
+        assert!(limits.try_acquire(bob).is_some());
+        drop(permits);
+        assert!(limits.try_acquire(alice).is_some());
+    }
 }
