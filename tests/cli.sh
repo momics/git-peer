@@ -36,9 +36,9 @@ test "$(ls -ld "$secret" | cut -c1-10)" = -rw-------
 
 bob=$(XDG_CONFIG_HOME="$test_dir/bob-config" XDG_DATA_HOME="$test_dir/bob-data" git peer id)
 git peer admit --yes "$bob?name=bob" app
-git peer list | grep -q '^read[[:space:]]app[[:space:]]'
+git peer list | grep '^read[[:space:]]app[[:space:]]' >/dev/null
 git peer revoke bob app
-if git peer list | grep -q '^read[[:space:]]app[[:space:]]'; then
+if git peer list | grep '^read[[:space:]]app[[:space:]]' >/dev/null; then
     echo "The revoked grant remained in the configuration" >&2
     exit 1
 fi
@@ -83,5 +83,49 @@ if git peer id; then
     exit 1
 fi
 test "$(cksum < "$secret")" = "$before"
+chmod 600 "$secret"
 
 printf '%s\n' 'CLI smoke test passed'
+
+git -C "$test_dir/server" -c user.email=alice@example.test -c user.name=Alice \
+    commit --quiet --allow-empty -m initial
+git -C "$test_dir/server" worktree add --quiet --detach "$test_dir/linked"
+git peer repo add "$test_dir/linked"
+git peer repo list | grep "^linked[[:space:]].*$identity/linked" >/dev/null
+
+policy="$XDG_CONFIG_HOME/git-peer/config.toml"
+chmod g+w "$policy"
+if git peer list; then
+    echo "Git Peer accepted a group-writable policy" >&2
+    exit 1
+fi
+chmod g-w "$policy"
+mv "$policy" "$policy.saved"
+ln -s "$policy.saved" "$policy"
+if git peer list; then
+    echo "Git Peer followed a policy symlink" >&2
+    exit 1
+fi
+rm "$policy"
+mv "$policy.saved" "$policy"
+
+mv "$test_dir/server" "$test_dir/old-server"
+git init -q "$test_dir/server"
+git peer repo list | grep '^app[[:space:]].*unavailable' >/dev/null
+git peer repo list | grep '^linked[[:space:]].*unavailable' >/dev/null
+
+if git peer repo pin app; then
+    echo "Git Peer accepted a replacement through the legacy migration command" >&2
+    exit 1
+fi
+
+cat >> "$policy" <<CONFIG
+[repos.legacy]
+path = "$test_dir/old-server"
+read = ["${bob#git+iroh://}"]
+CONFIG
+git peer repo list | grep '^legacy[[:space:]].*unpinned' >/dev/null
+git peer repo pin legacy
+git peer repo list | grep "^legacy[[:space:]].*$identity/legacy" >/dev/null
+git peer list | grep '^read[[:space:]]legacy[[:space:]]' >/dev/null
+printf '%s\n' 'Policy and repository pin checks passed'

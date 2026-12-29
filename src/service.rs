@@ -359,20 +359,8 @@ fn as_utf8(path: &Path) -> Result<&str> {
         .with_context(|| format!("non-UTF-8 service path {}", path.display()))
 }
 
-fn service_settings() -> Result<(PathBuf, [(&'static str, PathBuf); 3])> {
+fn service_settings() -> Result<(PathBuf, [(&'static str, PathBuf); 4])> {
     let executable = env::current_exe().context("resolve the git-peer executable")?;
-    let executable_dir = executable
-        .parent()
-        .context("executable directory is missing")?;
-    let cwd = env::current_dir()?;
-    let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
-    let mut entries = vec![executable_dir.to_path_buf()];
-    for entry in env::split_paths(&path).filter(|entry| !entry.as_os_str().is_empty()) {
-        let entry = cwd.join(entry);
-        if !entries.contains(&entry) {
-            entries.push(entry);
-        }
-    }
     let config_dir = config::config_dir()?;
     let data_dir = config::data_dir()?;
     let settings = [
@@ -390,7 +378,8 @@ fn service_settings() -> Result<(PathBuf, [(&'static str, PathBuf); 3])> {
                 .context("XDG data root is missing")?
                 .into(),
         ),
-        ("PATH", env::join_paths(entries)?.into()),
+        ("PATH", net::SYSTEM_PATH.into()),
+        (net::GIT_EXECUTABLE_ENV, net::trusted_git()?),
     ];
     Ok((executable, settings))
 }

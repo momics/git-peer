@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -31,6 +31,129 @@ pub struct Repo {
     pub path: PathBuf,
     #[serde(default)]
     pub read: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<RepositoryPin>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct DirectoryPin {
+    path: PathBuf,
+    file_id: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RepositoryPin {
+    root: DirectoryPin,
+    git_dir: DirectoryPin,
+    common_dir: DirectoryPin,
+}
+
+impl DirectoryPin {
+    fn capture(path: &Path) -> Result<Self> {
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("resolve {}", path.display()))?;
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(metadata.is_dir(), "{} must be a directory", path.display());
+        let file_id = format!("{}:{}", metadata.dev(), metadata.ino());
+        Ok(Self { path, file_id })
+    }
+}
+
+/// Read a Git directory pointer without following symlinks or opening special files.
+fn read_pointer(path: &Path) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "{} must be a regular file",
+        path.display()
+    );
+    let mut contents = String::new();
+    file.take(8193).read_to_string(&mut contents)?;
+    ensure!(contents.len() <= 8192, "Git directory pointer is too long");
+    let value = contents.trim_end_matches(['\r', '\n']);
+    ensure!(
+        !value.is_empty() && !value.contains(['\r', '\n', '\0']),
+        "invalid Git directory pointer"
+    );
+    Ok(value.to_owned())
+}
+
+impl RepositoryPin {
+    fn capture(path: &Path) -> Result<Self> {
+        let root = DirectoryPin::capture(path)?;
+        ensure!(root.path == path, "registered repository path has changed");
+        let dot_git = path.join(".git");
+        let git_dir = match fs::symlink_metadata(&dot_git) {
+            Ok(metadata) if metadata.is_file() => {
+                let gitfile = read_pointer(&dot_git)?;
+                let target = gitfile
+                    .strip_prefix("gitdir: ")
+                    .context("invalid Git worktree pointer")?;
+                DirectoryPin::capture(&path.join(target))?
+            }
+            Ok(_) => DirectoryPin::capture(&dot_git)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => DirectoryPin::capture(path)?,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", dot_git.display()));
+            }
+        };
+        let common_file = git_dir.path.join("commondir");
+        let common_dir = match fs::symlink_metadata(&common_file) {
+            Ok(_) => DirectoryPin::capture(&git_dir.path.join(read_pointer(&common_file)?))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                DirectoryPin::capture(&git_dir.path)?
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", common_file.display()));
+            }
+        };
+        Ok(Self {
+            root,
+            git_dir,
+            common_dir,
+        })
+    }
+}
+
+impl Repo {
+    pub fn register(path: PathBuf) -> Result<Self> {
+        let pin = Some(RepositoryPin::capture(&path)?);
+        Ok(Self {
+            path,
+            read: Vec::new(),
+            pin,
+        })
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pin.is_some()
+    }
+
+    pub fn pin_legacy(&mut self, registered: Self) -> Result<()> {
+        ensure!(
+            !self.is_pinned(),
+            "repository already pinned; remove and add it to approve a replacement"
+        );
+        self.path = registered.path;
+        self.pin = registered.pin;
+        Ok(())
+    }
+
+    pub fn verified_git_dir(&self) -> Result<PathBuf> {
+        let pin = self
+            .pin
+            .as_ref()
+            .context("repository is unpinned; run git peer repo pin <name>")?;
+        let current = RepositoryPin::capture(&self.path)?;
+        ensure!(pin == &current, "registered repository storage has changed");
+        Ok(current.git_dir.path)
+    }
 }
 
 fn xdg_dir(variable: &str, fallback: &str) -> Result<PathBuf> {
@@ -98,7 +221,9 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 pub fn canonical_key(key: &str) -> Result<String> {
-    let key: PublicKey = key.parse().context("invalid iroh public key")?;
+    let key: PublicKey = key
+        .parse()
+        .context("invalid iroh public key (expected 64 hexadecimal or 52 base32 characters)")?;
     Ok(key.to_string())
 }
 
@@ -129,13 +254,67 @@ impl Config {
     }
 }
 
+fn owned(metadata: &fs::Metadata) -> bool {
+    // SAFETY: geteuid takes no arguments and has no memory preconditions.
+    metadata.uid() == unsafe { libc::geteuid() }
+}
+
+fn verify_config_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    ensure!(
+        metadata.is_dir() && owned(metadata) && metadata.mode() & 0o022 == 0,
+        "{} must be a directory owned by the current user without group or other write access",
+        path.display()
+    );
+    Ok(())
+}
+
+fn ensure_config_dir() -> Result<PathBuf> {
+    let dir = config_dir()?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    verify_config_dir(&dir, &fs::symlink_metadata(&dir)?)?;
+    Ok(dir)
+}
+
+fn open_config(path: &Path) -> Result<Option<File>> {
+    let dir = path.parent().context("configuration path has no parent")?;
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) => verify_config_dir(dir, &metadata)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", dir.display())),
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("open {} (must not be a symlink)", path.display()));
+        }
+    };
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && owned(&metadata) && metadata.mode() & 0o022 == 0,
+        "{} must be a regular file owned by the current user without group or other write access",
+        path.display()
+    );
+    Ok(Some(file))
+}
+
 pub fn load() -> Result<Config> {
     let path = config_path()?;
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    let Some(mut file) = open_config(&path)? else {
+        return Ok(Config::default());
     };
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .with_context(|| format!("read {}", path.display()))?;
     let mut config: Config =
         toml::from_str(&contents).with_context(|| format!("parse {}", path.display()))?;
     config
@@ -153,14 +332,21 @@ fn lock(dir: &Path, name: &str) -> Result<File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
         .with_context(|| format!("open {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && owned(&metadata) && metadata.mode() & 0o022 == 0,
+        "{} must be a regular file owned by the current user without group or other write access",
+        path.display()
+    );
     FileExt::lock_exclusive(&file).with_context(|| format!("lock {}", path.display()))?;
     Ok(file)
 }
 
 pub fn update(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
-    let dir = config_dir()?;
+    let dir = ensure_config_dir()?;
     let _lock = lock(&dir, "config.lock")?;
     let mut config = load()?;
     change(&mut config)?;
@@ -175,9 +361,12 @@ pub fn update(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
 }
 
 pub fn ensure_config_file() -> Result<()> {
-    let dir = config_dir()?;
+    let dir = ensure_config_dir()?;
     let _lock = lock(&dir, "config.lock")?;
     let path = config_path()?;
+    if open_config(&path)?.is_some() {
+        return Ok(());
+    }
     let mut file = NamedTempFile::new_in(&dir)?;
     file.write_all(toml::to_string_pretty(&Config::default())?.as_bytes())?;
     file.as_file().sync_all()?;

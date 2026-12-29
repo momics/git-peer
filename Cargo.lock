@@ -893,12 +893,13 @@ dependencies = [
 
 [[package]]
 name = "git-peer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
  "fs2",
  "iroh",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

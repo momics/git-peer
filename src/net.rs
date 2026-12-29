@@ -1,10 +1,11 @@
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -19,7 +20,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     process::Command,
     signal::unix::{SignalKind, signal},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::timeout,
 };
@@ -29,10 +30,95 @@ use crate::{Link, config};
 const ALPN: &[u8] = b"git-peer/1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_PEER_REQUESTS: usize = 64;
+const MAX_HANDSHAKES: usize = 64;
+const MAX_TRANSFERS: usize = 16;
+const MAX_REQUESTS_PER_PEER: usize = 4;
+const MAX_LOCAL_HEADERS: usize = 16;
+const MAX_LOCAL_FORWARDS: usize = 16;
 const REQUEST_LIMIT: usize = 8192;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const DENIED: &str = "repository unavailable or access denied";
+const BUSY: &str = "peer is busy; try again";
+pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+pub const GIT_EXECUTABLE_ENV: &str = "GIT_PEER_GIT";
+
+#[derive(Default)]
+struct PeerLimits {
+    keys: Mutex<HashMap<EndpointId, Weak<Semaphore>>>,
+}
+
+impl PeerLimits {
+    fn try_acquire(&self, key: EndpointId) -> Option<OwnedSemaphorePermit> {
+        let mut keys = self.keys.lock().ok()?;
+        keys.retain(|_, entry| entry.strong_count() > 0);
+        let limit = keys.entry(key).or_default();
+        let semaphore = limit.upgrade().unwrap_or_else(|| {
+            let semaphore = Arc::new(Semaphore::new(MAX_REQUESTS_PER_PEER));
+            *limit = Arc::downgrade(&semaphore);
+            semaphore
+        });
+        semaphore.try_acquire_owned().ok()
+    }
+}
+
+pub fn trusted_git() -> Result<PathBuf> {
+    let requested = match std::env::var_os(GIT_EXECUTABLE_ENV) {
+        Some(path) => PathBuf::from(path),
+        None => [Path::new("/usr/bin/git"), Path::new("/bin/git")]
+            .into_iter()
+            .find(|path| path.is_file())
+            .context("system Git was not found; set GIT_PEER_GIT to a trusted absolute executable")?
+            .to_path_buf(),
+    };
+    ensure!(
+        requested.is_absolute(),
+        "GIT_PEER_GIT must be an absolute path"
+    );
+    let path = requested
+        .canonicalize()
+        .with_context(|| format!("resolve Git executable {}", requested.display()))?;
+    let executable = path.metadata()?;
+    ensure!(
+        executable.is_file() && executable.permissions().mode() & 0o111 != 0,
+        "Git executable {} is not an executable file",
+        path.display()
+    );
+    // getuid has no inputs and reads the process identity.
+    let uid = unsafe { libc::geteuid() };
+    for component in path.ancestors() {
+        let metadata = component.metadata()?;
+        ensure!(
+            metadata.uid() == 0 || metadata.uid() == uid,
+            "Git executable path {} is owned by another user",
+            component.display()
+        );
+        ensure!(
+            metadata.permissions().mode() & 0o022 == 0,
+            "Git executable path {} is group- or world-writable",
+            component.display()
+        );
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_request_budget_is_independent_and_reusable() {
+        let limits = PeerLimits::default();
+        let alice = iroh::SecretKey::generate().public();
+        let bob = iroh::SecretKey::generate().public();
+        let permits: Vec<_> = (0..MAX_REQUESTS_PER_PEER)
+            .map(|_| limits.try_acquire(alice).unwrap())
+            .collect();
+        assert!(limits.try_acquire(alice).is_none());
+        assert!(limits.try_acquire(bob).is_some());
+        drop(permits);
+        assert!(limits.try_acquire(alice).is_some());
+    }
+}
 
 #[derive(Debug)]
 struct InboundAuthorization;
@@ -44,9 +130,12 @@ impl EndpointHooks for InboundAuthorization {
         }
 
         let key = connection.remote_id().to_string();
-        if config::load()
-            .is_ok_and(|config| config.repos.values().any(|repo| repo.read.contains(&key)))
-        {
+        if config::load().is_ok_and(|config| {
+            config
+                .repos
+                .values()
+                .any(|repo| repo.read.contains(&key) && repo.verified_git_dir().is_ok())
+        }) {
             AfterHandshakeOutcome::Accept
         } else {
             AfterHandshakeOutcome::Reject {
@@ -266,7 +355,12 @@ async fn bridge(
     Ok(())
 }
 
-async fn handle_local(endpoint: Endpoint, mut socket: UnixStream) -> Result<()> {
+async fn handle_local(
+    endpoint: Endpoint,
+    mut socket: UnixStream,
+    header: OwnedSemaphorePermit,
+    forwards: &Semaphore,
+) -> Result<()> {
     let request = timeout(HEADER_TIMEOUT, read_frame(&mut socket, REQUEST_LIMIT))
         .await
         .context("missing local request")??;
@@ -282,34 +376,53 @@ async fn handle_local(endpoint: Endpoint, mut socket: UnixStream) -> Result<()> 
             };
             write_frame(&mut socket, &reply).await
         }
-        LocalRequest::Forward { key, request } => match dial(&endpoint, key, &request).await {
-            Ok((send, recv)) => {
-                let (local_recv, local_send) = socket.into_split();
-                bridge(send, local_recv, local_send, recv).await
+        LocalRequest::Forward { key, request } => {
+            let Ok(_forward) = forwards.try_acquire() else {
+                return write_frame(&mut socket, &Reply::Failed(BUSY.into())).await;
+            };
+            drop(header);
+            match dial(&endpoint, key, &request).await {
+                Ok((send, recv)) => {
+                    let (local_recv, local_send) = socket.into_split();
+                    bridge(send, local_recv, local_send, recv).await
+                }
+                Err(err) => {
+                    write_frame(
+                        &mut socket,
+                        &Reply::Failed(format!("could not reach peer: {err:#}")),
+                    )
+                    .await
+                }
             }
-            Err(err) => {
-                write_frame(
-                    &mut socket,
-                    &Reply::Failed(format!("could not reach peer: {err:#}")),
-                )
-                .await
-            }
-        },
+        }
     }
 }
 
-async fn handle_peer(connection: Connection) -> Result<()> {
-    let key = connection.remote_id().to_string();
+async fn finish_reply(mut send: iroh::endpoint::SendStream, reply: Reply) -> Result<()> {
+    timeout(HEADER_TIMEOUT, write_frame(&mut send, &reply)).await??;
+    send.finish()?;
+    let _ = timeout(HEADER_TIMEOUT, send.stopped()).await;
+    Ok(())
+}
+
+async fn handle_peer(
+    connection: Connection,
+    header: OwnedSemaphorePermit,
+    keys: &PeerLimits,
+    transfers: &Semaphore,
+    git: &Path,
+) -> Result<()> {
+    let key = connection.remote_id();
+    let Some(_peer) = keys.try_acquire(key) else {
+        connection.close(2u32.into(), BUSY.as_bytes());
+        return Ok(());
+    };
+    let key = key.to_string();
     let (mut send, mut recv) = timeout(HEADER_TIMEOUT, connection.accept_bi()).await??;
     let request: Request = timeout(HEADER_TIMEOUT, read_frame(&mut recv, REQUEST_LIMIT)).await??;
     let config = match config::load() {
         Ok(config) => config,
-        Err(_) => {
-            write_frame(&mut send, &Reply::Failed(DENIED.into())).await?;
-            send.finish()?;
-            let _ = timeout(HEADER_TIMEOUT, send.stopped()).await;
-            return Ok(());
-        }
+        Err(_) => return finish_reply(send, Reply::Failed(DENIED.into())).await,
     };
 
     match request {
@@ -317,56 +430,49 @@ async fn handle_peer(connection: Connection) -> Result<()> {
             let names = config
                 .repos
                 .into_iter()
-                .filter_map(|(name, repo)| repo.read.contains(&key).then_some(name))
+                .filter_map(|(name, repo)| {
+                    (repo.read.contains(&key) && repo.verified_git_dir().is_ok()).then_some(name)
+                })
                 .collect();
-            write_frame(&mut send, &Reply::Repos(names)).await?;
-            send.finish()?;
-            let _ = timeout(HEADER_TIMEOUT, send.stopped()).await;
+            finish_reply(send, Reply::Repos(names)).await?;
         }
         Request::Fetch { repo } => {
-            let grant = config
+            let git_dir = config
                 .repos
                 .get(&repo)
-                .filter(|repo| repo.read.contains(&key));
-            let Some(grant) = grant else {
-                write_frame(&mut send, &Reply::Failed(DENIED.into())).await?;
-                send.finish()?;
-                let _ = timeout(HEADER_TIMEOUT, send.stopped()).await;
-                return Ok(());
+                .filter(|repo| repo.read.contains(&key))
+                .and_then(|repo| repo.verified_git_dir().ok());
+            let Some(git_dir) = git_dir else {
+                return finish_reply(send, Reply::Failed(DENIED.into())).await;
             };
-            let git_entry = grant.path.join(".git");
-            let git_dir = if git_entry.exists() {
-                &git_entry
-            } else {
-                &grant.path
+            let Ok(_transfer) = transfers.try_acquire() else {
+                return finish_reply(send, Reply::Failed(BUSY.into())).await;
             };
-            let mut command = Command::new("git");
+            drop(header);
+            let mut command = Command::new(git);
             command
                 .arg("upload-pack")
                 .arg("--strict")
                 .arg("--timeout=300")
                 .arg("--")
                 .arg(git_dir)
+                .env_clear()
+                .env("PATH", SYSTEM_PATH)
+                .env("LC_ALL", "C")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
-            for (name, _) in std::env::vars_os() {
-                if name.to_string_lossy().starts_with("GIT_") {
-                    command.env_remove(name);
-                }
-            }
             let mut child = match command.spawn() {
                 Ok(child) => child,
                 Err(_) => {
-                    write_frame(
-                        &mut send,
-                        &Reply::Failed("could not start Git upload-pack".into()),
+                    return finish_reply(
+                        send,
+                        Reply::Failed("could not start Git upload-pack".into()),
                     )
-                    .await?;
-                    send.finish()?;
-                    let _ = timeout(HEADER_TIMEOUT, send.stopped()).await;
-                    return Ok(());
+                    .await;
                 }
             };
             let stdin = child.stdin.take().context("missing Git stdin")?;
@@ -402,6 +508,7 @@ pub async fn serve() -> Result<()> {
         .context("another git peer service is already running")?;
 
     let config = config::load()?;
+    let git = Arc::new(trusted_git()?);
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let endpoint = bind(true).await?;
@@ -436,26 +543,30 @@ pub async fn serve() -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
 
     println!("ready {} {}", endpoint.id(), config.repos.len());
-    let peer_slots = Arc::new(Semaphore::new(MAX_PEER_REQUESTS));
+    let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    let transfers = Arc::new(Semaphore::new(MAX_TRANSFERS));
+    let keys = Arc::new(PeerLimits::default());
+    let local_headers = Arc::new(Semaphore::new(MAX_LOCAL_HEADERS));
+    let local_forwards = Arc::new(Semaphore::new(MAX_LOCAL_FORWARDS));
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
             Some(incoming) = endpoint.accept() => {
-                let Ok(permit) = peer_slots.clone().try_acquire_owned() else {
+                let Ok(header) = handshakes.clone().try_acquire_owned() else {
                     incoming.refuse();
                     continue;
                 };
+                let (git, keys, transfers) = (git.clone(), keys.clone(), transfers.clone());
                 requests.spawn(async move {
-                    let _permit = permit;
                     let result = async {
                         let connection = match timeout(HEADER_TIMEOUT, async { incoming.await }).await? {
                             Ok(connection) => connection,
                             Err(ConnectingError::LocallyRejected { .. }) => return Ok(()),
                             Err(err) => return Err(err.into()),
                         };
-                        handle_peer(connection).await
+                        handle_peer(connection, header, &keys, &transfers, &git).await
                     }.await;
                     if let Err(err) = result {
                         eprintln!("git peer request: {err:#}");
@@ -464,9 +575,13 @@ pub async fn serve() -> Result<()> {
             }
             local = socket.accept() => {
                 let (socket, _) = local?;
+                let Ok(header) = local_headers.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let endpoint = endpoint.clone();
+                let forwards = local_forwards.clone();
                 requests.spawn(async move {
-                    if let Err(err) = handle_local(endpoint, socket).await {
+                    if let Err(err) = handle_local(endpoint, socket, header, &forwards).await {
                         eprintln!("git peer local request: {err:#}");
                     }
                 });

@@ -10,6 +10,7 @@ export XDG_CONFIG_HOME="$fixture/config & team"
 export XDG_DATA_HOME="$fixture/data & team"
 export GIT_PEER_TEST_DIR="$fixture/network"
 export PATH="$fixture/bin:$PATH"
+unset GIT_PEER_GIT
 mkdir -p "$fixture/bin" "$GIT_PEER_TEST_DIR"
 cat > "$fixture/bin/launchctl" <<'PY'
 #!/usr/bin/env python3
@@ -28,6 +29,9 @@ elif args[0] == "bootstrap":
     assert job["RunAtLoad"]
     assert job["EnvironmentVariables"]["XDG_CONFIG_HOME"] == os.environ["XDG_CONFIG_HOME"]
     assert job["EnvironmentVariables"]["XDG_DATA_HOME"] == os.environ["XDG_DATA_HOME"]
+    assert job["EnvironmentVariables"]["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin"
+    git_path = Path(job["EnvironmentVariables"]["GIT_PEER_GIT"])
+    assert git_path.is_absolute() and git_path.is_file()
     env = dict(os.environ, **job["EnvironmentVariables"])
     with open(job["StandardOutPath"], "ab") as log:
         proc = subprocess.Popen(job["ProgramArguments"], env=env, stdin=subprocess.DEVNULL,
