@@ -4,6 +4,18 @@ Fetch from teammates directly over iroh. Each peer serves their own repositories
 
 [Install and run](docs/installation.md) · [Design decisions](docs/decisions.md) · [Implementation brief](BRIEF.md) · [Verification](docs/verification.md)
 
+## Install
+
+You need Git on macOS or Linux. For the [latest release](https://github.com/momics/git-peer/releases/latest), run this in a terminal. The [installer](scripts/download.sh) downloads the matching archive, checks its SHA-256 digest and installs both Git commands in `~/.local/bin`. No Rust or administrator account is needed.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/momics/git-peer/main/scripts/download.sh | sh
+```
+
+**Building from this checkout?** With stable Rust installed, run `./scripts/install.sh` instead. This also works before the first release.
+
+Run `git peer id` to print your shareable identity link. If Git cannot find the command, run `export PATH="$HOME/.local/bin:$PATH"` and add that line to your shell profile. See [installation and background services](docs/installation.md) for other options.
+
 ## Share a repository
 
 Bob runs `git peer id` and sends Alice the resulting identity URL. Alice verifies the public key with Bob, then runs the following commands. Replace the example URLs with the actual links.
@@ -19,7 +31,13 @@ Alice sends Bob the app URL from the listing. Leave the foreground server runnin
 
 ## Fetch and review
 
-Inside his existing checkout, Bob chooses a local name for Alice.
+If Bob is starting fresh, he can clone directly while Alice is serving.
+
+```sh
+git clone 'git+iroh://<alice-key>/app'
+```
+
+If Bob already has a checkout, he can keep it and add Alice as a remote instead.
 
 ```sh
 git peer add 'git+iroh://<alice-key>/app' --as alice

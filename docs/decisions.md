@@ -33,3 +33,5 @@ The iroh ALPN is `git-peer/1`. Each connection carries a request on a bidirectio
 - A missing name and a denied name return the same failure.
 
 A private Unix socket lets local commands reuse the serving endpoint for outgoing requests and check readiness. Without the service a fetch uses a temporary client. The local control interface and the remote protocol accept different request types. Future CI requests belong on their own ALPN with their own permissions.
+
+The listener caps simultaneous inbound requests at 64 and passes a 300-second inactivity timeout to upload-pack. This bounds concurrent peer work without setting a fixed deadline for an active transfer.

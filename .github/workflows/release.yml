@@ -47,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: git-peer-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: dist/*.tar.gz*
           if-no-files-found: error
 
   publish:
@@ -63,4 +63,4 @@ jobs:
       - name: Publish archives
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/*.tar.gz --repo "${{ github.repository }}" --verify-tag --generate-notes
+        run: gh release create "${{ github.ref_name }}" dist/*.tar.gz* --repo "${{ github.repository }}" --verify-tag --generate-notes

@@ -5,7 +5,11 @@ current user's launchd GUI session on macOS and systemd user manager on Linux.
 Each user runs one listener for all their registered repositories. An account
 without a service manager session can still run the listener in the foreground.
 
-## Release archive
+## Quick install
+
+Run the [one-line installer](../README.md#install) or download [the script](../scripts/download.sh), inspect it and run `sh download.sh`. It selects the latest release for Apple silicon, Intel Mac, or glibc Linux on arm64 or x86-64. Repeat to upgrade. If a background service is running, run `git peer stop` and `git peer start` after upgrading.
+
+## Manual release archive
 
 Choose the archive for your operating system and CPU from the project's releases.
 On Linux, the GNU archive requires glibc. The release builds use Ubuntu 22.04
@@ -21,11 +25,12 @@ Replace `<target>` with the archive's target name.
 
 ## Build from source
 
-From the source checkout, use a current stable Rust toolchain and system Git.
+Use a current stable Rust toolchain and system Git.
 
 ```sh
-cargo build --release --locked
-./scripts/install.sh ./target/release/git-peer
+git clone https://github.com/momics/git-peer.git
+cd git-peer
+./scripts/install.sh
 ```
 
 Both methods install `git-peer` and the `git-remote-git+iroh` symlink in

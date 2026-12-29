@@ -9,6 +9,12 @@ case "$bindir" in
     /*) ;;
     *) printf '%s\n' 'GIT_PEER_BIN_DIR must be an absolute path.' >&2; exit 1 ;;
 esac
+if [ "$#" -eq 0 ] && [ ! -f "$binary" ] && [ -f "$script_dir/../Cargo.toml" ]; then
+    command -v cargo >/dev/null || { echo "Install Rust or use a prebuilt release archive." >&2; exit 1; }
+    root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+    (cd "$root" && cargo build --locked --release --target-dir "$root/target")
+    binary="$root/target/release/git-peer"
+fi
 test -f "$binary" || { printf 'Executable missing at %s\n' "$binary" >&2; exit 1; }
 
 mkdir -p "$bindir"
@@ -32,3 +38,8 @@ if [ ! -L "$helper" ]; then
     ln -s git-peer "$helper"
 fi
 printf 'Installed git-peer and git-remote-git+iroh in %s\n' "$bindir"
+
+case ":${PATH:-}:" in
+    *":$bindir:"*) printf 'Run git peer id to see your identity link.\n' ;;
+    *) printf 'Add this directory to your PATH before using git peer: %s\n' "$bindir" ;;
+esac
