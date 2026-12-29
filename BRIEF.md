@@ -35,7 +35,7 @@ Bob sends Alice the link printed by `git peer id`. Alice verifies Bob’s key an
 # Alice registers two repositories and grants Bob access to one
 git peer repo add ~/code/app
 git peer repo add ~/code/tools
-git peer admit 'git+iroh://<bob-key>?name=bob' app
+git peer admit 'git+iroh://<bob-key>' app --as bob
 git peer serve
 ```
 
