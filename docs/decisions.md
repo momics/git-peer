@@ -35,3 +35,11 @@ The iroh ALPN is `git-peer/1`. Each connection carries a request on a bidirectio
 A private Unix socket lets local commands reuse the serving endpoint for outgoing requests and check readiness. Without the service a fetch uses a temporary client. The local control interface and the remote protocol accept different request types. Future CI requests belong on their own ALPN with their own permissions.
 
 The listener caps simultaneous inbound requests at 64 and passes a 300-second inactivity timeout to upload-pack. This bounds concurrent peer work without setting a fixed deadline for an active transfer.
+
+## Admission after the handshake
+
+The serving endpoint uses iroh’s `EndpointHooks::after_handshake`. At that point TLS has authenticated the remote key. Incoming connections require at least one current repository grant. An unknown key, a contact with no grants, or a configuration error results in a generic close before the application accepts a stream. Outbound connections remain independent, including requests sent through the running service.
+
+Admission does not authorize a particular repository. A fresh configuration read checks discovery and fetch requests, including grants changed since the handshake. Revocation stops new access but does not interrupt an already authorized transfer.
+
+This boundary cannot prevent handshake work or hide network addresses. Iroh can start NAT traversal before the hook runs. See the [iroh hook contract](https://docs.rs/iroh/1.7.0/iroh/endpoint/trait.EndpointHooks.html#method.after_handshake).

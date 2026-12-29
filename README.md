@@ -58,6 +58,8 @@ git peer add alice/app
 
 ## Manage access
 
+A saved contact has no access by default. After iroh verifies the connecting key, the server closes the connection unless that key can read at least one repository. It checks access again for each request. Revoking the last grant blocks new connections. A transfer already underway can finish.
+
 ```sh
 git peer list
 git peer revoke bob app
@@ -74,3 +76,9 @@ Use `git peer config path` to locate the [TOML configuration](BRIEF.md#configura
 | --- | --- |
 | `~/.config/git-peer/config.toml` | Peer labels, registered paths and public keys granted read access |
 | `~/.local/share/git-peer/identity.key` | Private endpoint key, owner-only. Never share this file. |
+
+See the [security review](docs/security-review.md) for deployment assumptions and remaining limits.
+
+## License
+
+git peer is available under the [MIT License](LICENSE).

@@ -11,17 +11,18 @@ Run the [one-line installer](../README.md#install) or download [the script](../s
 
 ## Manual release archive
 
-Choose the archive for your operating system and CPU from the project's releases.
+Download the archive and matching `.sha256` file from the same [release](https://github.com/momics/git-peer/releases). The checksum detects corruption. Both files come from GitHub, so this check still requires trust in the release publisher.
 On Linux, the GNU archive requires glibc. The release builds use Ubuntu 22.04
 for x86-64 and Ubuntu 24.04 for arm64.
 
-```sh
-tar -xzf git-peer-<target>.tar.gz
-cd git-peer-<target>
-./install.sh
-```
+In the download directory, set `target` to match the archive name. This example uses Apple silicon. On Linux you can substitute `sha256sum -c` for `shasum -a 256 -c`.
 
-Replace `<target>` with the archive's target name.
+```sh
+target=aarch64-apple-darwin
+shasum -a 256 -c "git-peer-$target.tar.gz.sha256" &&
+  tar -xzf "git-peer-$target.tar.gz" &&
+  "./git-peer-$target/install.sh"
+```
 
 ## Build from source
 
