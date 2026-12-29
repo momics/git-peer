@@ -22,3 +22,5 @@ The initial macOS run verified native clone, direct URLs, discovery filtered by 
 - Verify each published archive on its target platform. Confirm the Git helper is on PATH and that upgrading preserves existing configuration.
 
 These checks require real hosts or login sessions. Passing the local suite alone does not establish release readiness.
+
+Hosted CI exercises x86-64 Linux and Intel macOS. Local verification also covered Apple silicon and arm64 Linux in Docker. Run the same suite on both architectures when changing transport or packaging.
