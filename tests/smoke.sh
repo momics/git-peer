@@ -29,7 +29,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir "$root/bin" "$root/network"
+mkdir "$root/bin" "$root/network" "$root/home"
 ln -s "$binary" "$root/bin/git-peer"
 ln -s "$binary" "$root/bin/git-remote-git+iroh"
 export PATH="$root/bin:$PATH"
@@ -43,6 +43,9 @@ alice() {
 }
 bob() {
     XDG_CONFIG_HOME="$root/bob/c" XDG_DATA_HOME="$root/bob/d" "$@"
+}
+carol() {
+    XDG_CONFIG_HOME="$root/carol/c" XDG_DATA_HOME="$root/carol/d" "$@"
 }
 
 wait_for_listener() {
@@ -78,14 +81,21 @@ git -C "$root/bob-app" remote remove origin
 
 alice_id=$(alice git peer id)
 bob_id=$(bob git peer id)
+carol_id=$(carol git peer id)
 alice_url=${alice_id%%\?*}
 alice git peer repo add "$root/app"
 alice git peer repo add "$root/tools"
 alice git peer admit "$bob_id" app --as bob --yes
-XDG_CONFIG_HOME="$root/alice/c" XDG_DATA_HOME="$root/alice/d" \
+alice git peer add "$carol_id" --as carol --yes
+env HOME="$root/home" XDG_CONFIG_HOME="$root/alice/c" XDG_DATA_HOME="$root/alice/d" \
     git-peer serve >"$root/alice.log" 2>&1 &
 alice_pid=$!
 wait_for_listener "$root/alice/d" "$alice_pid"
+
+carol git peer add "$alice_id" --as alice --yes
+expect_failure carol git peer repos alice
+test ! -s "$root/expected-output"
+expect_failure carol git ls-remote "$alice_url/app"
 
 bob git peer add "$alice_id" --as alice --yes
 bob git peer repos alice > "$root/available"
@@ -124,11 +134,12 @@ git for-each-ref refs/heads refs/tags > "$root/refs"
 cp .git/index "$root/index"
 cp file "$root/file"
 cp untracked "$root/untracked"
-XDG_CONFIG_HOME="$root/bob/c" XDG_DATA_HOME="$root/bob/d" \
+env HOME="$root/home" XDG_CONFIG_HOME="$root/bob/c" XDG_DATA_HOME="$root/bob/d" \
     git-peer serve >"$root/bob.log" 2>&1 &
 bob_pid=$!
 wait_for_listener "$root/bob/d" "$bob_pid"
-bob git fetch alice
+# The helper can reach Alice only through Bob's running endpoint here.
+bob env GIT_PEER_TEST_DIR="$root/unavailable-network" git fetch alice
 test "$(git rev-parse refs/remotes/alice/main)" = "$(git -C "$root/app" rev-parse HEAD)"
 git for-each-ref refs/heads refs/tags > "$root/actual-refs"
 cmp "$root/refs" "$root/actual-refs"
@@ -143,8 +154,9 @@ cp "$alice_config" "$root/good-config"
 printf '[invalid\n' > "$alice_config"
 expect_failure alice git peer status
 grep -q '^git peer: configuration error:' "$root/expected-error"
+expect_failure bob git peer repos alice
+test ! -s "$root/expected-output"
 expect_failure bob git ls-remote "$alice_url/app"
-cmp "$root/denied" "$root/expected-error"
 mv "$root/good-config" "$alice_config"
 alice git peer status | grep -q '^ready .* 2$'
 bob git ls-remote "$alice_url/app" >/dev/null
@@ -154,9 +166,18 @@ bob git peer repos alice > "$root/available"
 grep -qF "$alice_url/tools" "$root/available"
 if grep -qF "$alice_url/app" "$root/available"; then exit 1; fi
 expect_failure bob git fetch alice
+alice git peer revoke bob tools
+expect_failure bob git peer repos alice
+test ! -s "$root/expected-output"
+expect_failure bob git ls-remote "$alice_url/tools"
+alice git peer admit bob tools
+bob git peer repos alice | grep -qF "$alice_url/tools"
+bob git ls-remote "$alice_url/tools" >/dev/null
+
 alice git peer repo remove tools
 test -d "$root/tools/.git"
 alice git peer repo add "$root/tools"
+expect_failure bob git peer repos alice
 expect_failure bob git ls-remote "$alice_url/tools"
 
 printf 'git peer smoke test passed\n'

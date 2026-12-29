@@ -9,7 +9,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::presets};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
+    endpoint::{AfterHandshakeOutcome, ConnectingError, Connection, EndpointHooks, Side, presets},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -30,6 +33,29 @@ const MAX_PEER_REQUESTS: usize = 64;
 const REQUEST_LIMIT: usize = 8192;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const DENIED: &str = "repository unavailable or access denied";
+
+#[derive(Debug)]
+struct InboundAuthorization;
+
+impl EndpointHooks for InboundAuthorization {
+    async fn after_handshake<'a>(&'a self, connection: &'a Connection) -> AfterHandshakeOutcome {
+        if connection.side() == Side::Client {
+            return AfterHandshakeOutcome::Accept;
+        }
+
+        let key = connection.remote_id().to_string();
+        if config::load()
+            .is_ok_and(|config| config.repos.values().any(|repo| repo.read.contains(&key)))
+        {
+            AfterHandshakeOutcome::Accept
+        } else {
+            AfterHandshakeOutcome::Reject {
+                error_code: 1u32.into(),
+                reason: DENIED.as_bytes().to_vec(),
+            }
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 enum Request {
@@ -112,7 +138,9 @@ async fn bind(serving: bool) -> Result<Endpoint> {
     }
     builder = builder.secret_key(config::secret()?);
     if serving {
-        builder = builder.alpns(vec![ALPN.to_vec()]);
+        builder = builder
+            .alpns(vec![ALPN.to_vec()])
+            .hooks(InboundAuthorization);
     }
     Ok(builder.bind().await?)
 }
@@ -270,7 +298,7 @@ async fn handle_local(endpoint: Endpoint, mut socket: UnixStream) -> Result<()> 
     }
 }
 
-async fn handle_peer(connection: iroh::endpoint::Connection) -> Result<()> {
+async fn handle_peer(connection: Connection) -> Result<()> {
     let key = connection.remote_id().to_string();
     let (mut send, mut recv) = timeout(HEADER_TIMEOUT, connection.accept_bi()).await??;
     let request: Request = timeout(HEADER_TIMEOUT, read_frame(&mut recv, REQUEST_LIMIT)).await??;
@@ -422,7 +450,11 @@ pub async fn serve() -> Result<()> {
                 requests.spawn(async move {
                     let _permit = permit;
                     let result = async {
-                        let connection = timeout(HEADER_TIMEOUT, async { incoming.await }).await??;
+                        let connection = match timeout(HEADER_TIMEOUT, async { incoming.await }).await? {
+                            Ok(connection) => connection,
+                            Err(ConnectingError::LocallyRejected { .. }) => return Ok(()),
+                            Err(err) => return Err(err.into()),
+                        };
                         handle_peer(connection).await
                     }.await;
                     if let Err(err) = result {
