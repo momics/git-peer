@@ -18,6 +18,15 @@ curl -fsSL https://raw.githubusercontent.com/momics/git-peer/main/scripts/downlo
 
 Run `git peer id` to print your shareable identity link. If Git cannot find the command, run `export PATH="$HOME/.local/bin:$PATH"` and add that line to your shell profile. See [installation and background services](docs/installation.md) for other options.
 
+## Update
+
+```sh
+git peer upgrade --check   # Show whether an update is available
+git peer upgrade           # Install the latest stable release
+```
+
+Git Peer checks only when you ask. If you have v0.1.1, run the installer above once to get the new command. See [updating Git Peer](docs/installation.md#update-git-peer) for verified updates and service behavior.
+
 ## Share a repository
 
 Bob runs `git peer id` and sends Alice the resulting identity URL. Alice verifies the public key with Bob, then runs the following commands. Replace the example URLs with the actual links.

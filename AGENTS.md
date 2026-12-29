@@ -32,6 +32,7 @@ cargo build --locked
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 sh tests/cli.sh
+sh tests/upgrade.sh
 sh tests/smoke.sh
 ```
 

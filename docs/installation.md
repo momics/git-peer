@@ -12,7 +12,7 @@ Run the [one-line installer](../README.md#install) or download [the script](../s
 To install a specific release, set `version` to an existing release tag.
 
 ```sh
-version=v0.1.1
+version=v0.1.2
 curl -fsSLo download.sh "https://raw.githubusercontent.com/momics/git-peer/$version/scripts/download.sh"
 sh download.sh "$version"
 ```
@@ -23,6 +23,21 @@ verify that the archive came from the release workflow for the selected tag.
 ```sh
 sh download.sh --verify "$version"
 ```
+
+## Update Git Peer
+
+```sh
+git peer upgrade --check
+git peer upgrade
+```
+
+The first command reports the installed and latest stable versions without installing anything. The second downloads a newer release for your platform, checks its SHA-256 checksum and replaces the installed executable in place. It keeps the Git helper link, identity, configuration, repositories and grants. Running it again when up to date leaves everything alone.
+
+For GitHub build attestation verification, use `git peer upgrade --verify` with an authenticated GitHub CLI. A failed verification stops the update.
+
+Run the command with the same `XDG_DATA_HOME` as your service if you customized it. A running background service restarts after installation, which can interrupt active transfers. A stopped service stays stopped. If you run `git peer serve` in a terminal, restart it yourself after upgrading.
+
+**Coming from v0.1.1?** Run the [installer](#quick-install) once to get the upgrade command. If you run a background service, stop and start it after that first install. For v0.1.0 follow the migration below.
 
 ## Upgrade from v0.1.0
 
