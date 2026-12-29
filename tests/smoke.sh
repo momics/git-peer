@@ -29,12 +29,15 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir "$root/bin" "$root/network" "$root/home"
+mkdir "$root/bin" "$root/network" "$root/home" "$root/untrusted-bin"
 ln -s "$binary" "$root/bin/git-peer"
 ln -s "$binary" "$root/bin/git-remote-git+iroh"
+printf '#!/bin/sh\nexit 97\n' >"$root/untrusted-bin/git"
+chmod +x "$root/untrusted-bin/git"
 export PATH="$root/bin:$PATH"
 export GIT_PEER_TEST_DIR="$root/network"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+unset GIT_PEER_GIT
 export GIT_AUTHOR_NAME=Tester GIT_AUTHOR_EMAIL=tester@example.invalid
 export GIT_COMMITTER_NAME=Tester GIT_COMMITTER_EMAIL=tester@example.invalid
 
@@ -88,6 +91,8 @@ alice git peer repo add "$root/tools"
 alice git peer admit "$bob_id" app --as bob --yes
 alice git peer add "$carol_id" --as carol --yes
 env HOME="$root/home" XDG_CONFIG_HOME="$root/alice/c" XDG_DATA_HOME="$root/alice/d" \
+    PATH="$root/untrusted-bin:$PATH" GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=uploadpack.hideRefs GIT_CONFIG_VALUE_0=refs/heads \
     git-peer serve >"$root/alice.log" 2>&1 &
 alice_pid=$!
 wait_for_listener "$root/alice/d" "$alice_pid"
@@ -107,12 +112,27 @@ expect_failure bob git ls-remote "$alice_url/unknown"
 cmp "$root/denied" "$root/expected-error"
 bob git clone -q "$alice_url/app" "$root/native-clone"
 test "$(git -C "$root/native-clone" rev-parse HEAD)" = "$(git -C "$root/app" rev-parse HEAD)"
+pasted_url=$(printf '%s\n\n/app' "$alice_url")
+bob git clone -q "$pasted_url" "$root/pasted-clone"
+test "$(git -C "$root/pasted-clone" rev-parse HEAD)" = "$(git -C "$root/app" rev-parse HEAD)"
 
 alice git peer admit bob tools
 bob git peer repos alice > "$root/available"
 grep -qF "$alice_url/app" "$root/available"
 grep -qF "$alice_url/tools" "$root/available"
 bob git ls-remote "$alice_url/tools" >/dev/null
+
+mv "$root/app" "$root/original-app"
+git init -q --initial-branch main "$root/app"
+git -C "$root/app" commit --allow-empty -qm replacement
+expect_failure bob git ls-remote "$alice_url/app"
+cmp "$root/denied" "$root/expected-error"
+bob git peer repos alice >"$root/available"
+grep -qF "$alice_url/tools" "$root/available"
+if grep -qF "$alice_url/app" "$root/available"; then exit 1; fi
+mv "$root/app" "$root/replacement-app"
+mv "$root/original-app" "$root/app"
+bob git ls-remote "$alice_url/app" >/dev/null
 
 printf 'alice\n' > "$root/app/file"
 git -C "$root/app" commit -qam alice

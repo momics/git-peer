@@ -77,6 +77,8 @@ enum RepoAction {
         #[arg(long = "as")]
         name: Option<String>,
     },
+    /// Pin an existing registration after verifying its repository path
+    Pin { name: String },
     /// List repository registrations and share links
     List,
     /// Remove a repository registration and all its grants
@@ -99,16 +101,29 @@ pub struct Link {
 
 impl Link {
     pub fn parse(value: &str) -> Result<Self> {
-        let authority_and_path = value
+        let target = value
             .strip_prefix("git+iroh://")
-            .context("expected a git+iroh:// share link")?
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default();
+            .context("expected a git+iroh:// share link")?;
+        let authority_and_path = target.split(['?', '#']).next().unwrap_or_default();
         let (key, path) = authority_and_path
             .split_once('/')
             .unwrap_or((authority_and_path, ""));
-        let key = canonical_key(key)?;
+        let unwrapped_key = key.trim_end_matches([' ', '\t', '\r', '\n']);
+        let wrapped = key != unwrapped_key
+            && authority_and_path.contains('/')
+            && key[unwrapped_key.len()..].contains(['\r', '\n'])
+            && unwrapped_key.len() == 64
+            && unwrapped_key.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let canonical = canonical_key(if wrapped { unwrapped_key } else { key })?;
+        let value = if wrapped {
+            format!("git+iroh://{unwrapped_key}{}", &target[key.len()..]).into()
+        } else {
+            std::borrow::Cow::Borrowed(value)
+        };
+        ensure!(
+            !value.bytes().any(|byte| byte.is_ascii_whitespace()),
+            "unexpected whitespace in share link"
+        );
         let repo = if path.is_empty() {
             None
         } else {
@@ -116,7 +131,7 @@ impl Link {
             Some(path.to_owned())
         };
 
-        let url = url::Url::parse(value).context("invalid git+iroh share link")?;
+        let url = url::Url::parse(&value).context("invalid git+iroh share link")?;
         ensure!(
             url.fragment().is_none(),
             "share links cannot contain fragments"
@@ -131,7 +146,11 @@ impl Link {
             name = Some(suggestion.into_owned());
         }
 
-        Ok(Self { key, repo, name })
+        Ok(Self {
+            key: canonical,
+            repo,
+            name,
+        })
     }
 }
 
@@ -344,6 +363,25 @@ fn grant(
     Ok(())
 }
 
+fn register_repo(path: PathBuf) -> Result<Repo> {
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("resolve {}", path.display()))?;
+    let dot_git = match path.join(".git").symlink_metadata() {
+        Ok(_) => ".git",
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ".",
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+    };
+    git_checked(
+        Command::new(net::trusted_git()?)
+            .arg("-C")
+            .arg(&path)
+            .args(["rev-parse", "--resolve-git-dir", dot_git]),
+    )
+    .with_context(|| format!("{} is not a Git repository root", path.display()))?;
+    Repo::register(path)
+}
+
 fn repo(action: RepoAction) -> Result<()> {
     match action {
         RepoAction::Add { path, name } => {
@@ -360,42 +398,42 @@ fn repo(action: RepoAction) -> Result<()> {
             };
             validate_name(&name)?;
 
-            // Resolve the repository at this directory, including linked worktrees and bare repos.
-            let mut git = Command::new("git");
-            git.arg("-C")
-                .arg(&path)
-                .arg("rev-parse")
-                .arg("--resolve-git-dir");
-            git.arg(if path.join(".git").exists() {
-                ".git"
-            } else {
-                "."
-            });
-            git_checked(&mut git)
-                .with_context(|| format!("{} is not a Git repository root", path.display()))?;
-
+            let repo = register_repo(path)?;
             config::update(|current| {
                 ensure!(
                     !current.repos.contains_key(&name),
                     "repository {name:?} is already registered"
                 );
-                current.repos.insert(
-                    name.clone(),
-                    Repo {
-                        path,
-                        read: Vec::new(),
-                    },
-                );
+                current.repos.insert(name.clone(), repo);
                 Ok(())
             })?;
             println!("Registered {name}");
+        }
+        RepoAction::Pin { name } => {
+            config::update(|current| {
+                let repo = current
+                    .repos
+                    .get_mut(&name)
+                    .with_context(|| format!("unknown local repository {name:?}"))?;
+                if repo.is_pinned() {
+                    repo.verified_git_dir()?;
+                } else {
+                    repo.pin_legacy(register_repo(repo.path.clone())?)?;
+                }
+                Ok(())
+            })?;
+            println!("Pinned {name}");
         }
         RepoAction::List => {
             let config = config::load()?;
             let key = config::secret()?.public().to_string();
             for (name, repo) in &config.repos {
                 let link = share_link(&key, Some(name), config.identity.name.as_deref());
-                println!("{name}\t{}\t{link}", repo.path.display());
+                if let Err(error) = repo.verified_git_dir() {
+                    println!("{name}\t{}\tunavailable: {error:#}", repo.path.display());
+                } else {
+                    println!("{name}\t{}\t{link}", repo.path.display());
+                }
             }
         }
         RepoAction::Remove { name } => {
@@ -523,6 +561,25 @@ mod tests {
         assert_eq!(link.name.as_deref(), Some("alice"));
         assert!(Link::parse(&format!("git+iroh://{key}/tools/../app")).is_err());
         assert!(Link::parse(&format!("git+iroh://{key}/app?name=alice&name=bob")).is_err());
+    }
+
+    #[test]
+    fn share_links_only_unwrap_a_complete_key_at_the_repository_boundary() {
+        let key = iroh::SecretKey::generate().public().to_string();
+        let link = Link::parse(&format!("git+iroh://{key}\n\n/test-repo")).unwrap();
+        assert_eq!(link.key, key);
+        assert_eq!(link.repo.as_deref(), Some("test-repo"));
+        assert!(
+            Link::parse(&format!(
+                "git+iroh://{}\n{}/test-repo",
+                &key[..32],
+                &key[32..]
+            ))
+            .is_err()
+        );
+        assert!(Link::parse(&format!("git+iroh://{}\n/test-repo", &key[..63])).is_err());
+        assert!(Link::parse(&format!("git+iroh://{key}/test-\nrepo")).is_err());
+        assert!(Link::parse(&format!("git+iroh://{key}/test-repo?name=bo\nb")).is_err());
     }
 
     #[test]

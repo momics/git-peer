@@ -35,7 +35,7 @@ sh tests/cli.sh
 sh tests/smoke.sh
 ```
 
-Both cargo test and the smoke suite need loopback UDP and Unix sockets. On macOS also run `tests/service-macos.sh` for service changes. See [verification](docs/verification.md) for real-network and login checks. Record behavior changes, decisions and remaining verification in the repository. Keep this as the only AGENTS.md.
+Both cargo test and the smoke suite need loopback UDP and Unix sockets. On macOS also run `tests/service-macos.sh` for service changes. See [verification](docs/verification.md) for real-network and login checks. Record public behavior changes and usage in the repository. Keep internal reviews, audit findings and private communications out of public files, commits, pull requests and release notes. Keep this as the only AGENTS.md.
 
 ## Integration
 

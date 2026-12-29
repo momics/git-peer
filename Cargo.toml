@@ -1,6 +1,6 @@
 [package]
 name = "git-peer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Fetch Git repositories directly from teammates over iroh"
@@ -11,6 +11,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
 iroh = "1.7"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

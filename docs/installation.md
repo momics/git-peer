@@ -7,11 +7,39 @@ without a service manager session can still run the listener in the foreground.
 
 ## Quick install
 
-Run the [one-line installer](../README.md#install) or download [the script](../scripts/download.sh), inspect it and run `sh download.sh`. It selects the latest release for Apple silicon, Intel Mac, or glibc Linux on arm64 or x86-64. Repeat to upgrade. If a background service is running, run `git peer stop` and `git peer start` after upgrading.
+Run the [one-line installer](../README.md#install) or download [the script](../scripts/download.sh), inspect it and run `sh download.sh`. It selects the latest release for Apple silicon, Intel Mac, or glibc Linux on arm64 or x86-64. If you already share repositories, follow the upgrade steps below.
+
+To install a specific release, set `version` to an existing release tag.
+
+```sh
+version=v0.1.1
+curl -fsSLo download.sh "https://raw.githubusercontent.com/momics/git-peer/$version/scripts/download.sh"
+sh download.sh "$version"
+```
+
+For releases with GitHub build attestations, an authenticated GitHub CLI can
+verify that the archive came from the release workflow for the selected tag.
+
+```sh
+sh download.sh --verify "$version"
+```
+
+## Upgrade from v0.1.0
+
+Readers can simply rerun the installer. On a Mac or Linux machine that **serves** repositories, follow these steps.
+
+Before upgrading, keep a private backup of the file shown by `git peer config path`. If you roll back to v0.1.0, restore that version’s configuration before starting it. It cannot read the new pin fields. Review the restored grants before serving.
+
+1. Stop a foreground listener with Ctrl-C. If you use the background service, run `git peer uninstall` to unregister it. Your identity and grants stay on disk.
+2. Run the installer above, then `git peer repo list`. Existing registrations show `unavailable` instead of a share URL until you confirm them.
+3. Check each displayed path and confirm the checkout is the one you intended to share. For a registration named `app`, run `git peer repo pin app`. Repeat for each existing repository. This preserves its grants.
+4. Run `git peer repo list` again to see the share URLs. Resume with `git peer serve`, `git peer start`, or `git peer install` for login startup.
+
+New registrations are pinned automatically. If you replace a checkout, remove its registration and add it again. Re-admit readers individually.
 
 ## Manual release archive
 
-Download the archive and matching `.sha256` file from the same [release](https://github.com/momics/git-peer/releases). The checksum detects corruption. Both files come from GitHub, so this check still requires trust in the release publisher.
+Download the archive and matching `.sha256` file from the same [release](https://github.com/momics/git-peer/releases).
 On Linux, the GNU archive requires glibc. The release builds use Ubuntu 22.04
 for x86-64 and Ubuntu 24.04 for arm64.
 
@@ -19,8 +47,22 @@ In the download directory, set `target` to match the archive name. This example 
 
 ```sh
 target=aarch64-apple-darwin
-shasum -a 256 -c "git-peer-$target.tar.gz.sha256" &&
-  tar -xzf "git-peer-$target.tar.gz" &&
+shasum -a 256 -c "git-peer-$target.tar.gz.sha256"
+```
+
+To check the build attestation on a manually downloaded archive, run this
+command before extracting it. Set `version` to the tag you downloaded from.
+
+```sh
+gh attestation verify "git-peer-$target.tar.gz" --repo momics/git-peer \
+  --signer-workflow momics/git-peer/.github/workflows/release.yml \
+  --source-ref "refs/tags/$version"
+```
+
+After verification succeeds, extract and install the archive.
+
+```sh
+tar -xzf "git-peer-$target.tar.gz" &&
   "./git-peer-$target/install.sh"
 ```
 
@@ -66,14 +108,21 @@ service. Configuration, identity, grants, repository files, and installed
 executables are kept.
 
 The service captures absolute paths to the installed executable, config root,
-data root, and executable search directories when first registered. Login
+data root, and Git executable when first registered. It uses a fixed system PATH.
+To select a custom Git, set `GIT_PEER_GIT` to its absolute path before registration. Login
 sessions can then locate the same configuration, private key, and system Git
 without loading your shell startup file. Set any custom `XDG_CONFIG_HOME` and
 `XDG_DATA_HOME` before first starting the service and keep them set when using
 Git Peer. To change the service paths, uninstall it before registering again.
 
-The default configuration file is `~/.config/git-peer/config.toml`. Use
-`git peer config path` to see the resolved path. The default private key is in
+Run `git peer config path` to locate your configuration. The default is
+`~/.config/git-peer/config.toml`. On macOS, if the default config root is
+unwritable, `XDG_CONFIG_HOME` is unset and no Git Peer directory exists there, Git Peer can use
+`~/Library/Application Support/git-peer/config.toml`. An explicit absolute
+`XDG_CONFIG_HOME` takes precedence. If both directories exist, the CLI defaults
+to the one under `~/.config` while an installed service keeps its original path.
+Set `XDG_CONFIG_HOME` explicitly when moving the configuration and re-register
+the service to use the same path. The default private key is in
 `~/.local/share/git-peer/identity.key`. If startup fails, Git Peer reports recent
 service logs when available. Logs are available through
 `journalctl --user -u git-peer.service` on Linux and at

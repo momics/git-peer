@@ -12,7 +12,9 @@ You need Git on macOS or Linux. For the [latest release](https://github.com/momi
 curl -fsSL https://raw.githubusercontent.com/momics/git-peer/main/scripts/download.sh | sh
 ```
 
-**Building from this checkout?** With stable Rust installed, run `./scripts/install.sh` instead. This also works before the first release.
+**Upgrading a host from v0.1.0?** Follow the [upgrade steps](docs/installation.md#upgrade-from-v010). Confirm each existing checkout with `git peer repo pin <name>` before sharing it again. Your grants are preserved.
+
+**Building from this checkout?** With stable Rust installed, run `./scripts/install.sh` instead.
 
 Run `git peer id` to print your shareable identity link. If Git cannot find the command, run `export PATH="$HOME/.local/bin:$PATH"` and add that line to your shell profile. See [installation and background services](docs/installation.md) for other options.
 

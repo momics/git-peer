@@ -23,6 +23,7 @@ async fn rejects_ungranted_peer_before_opening_a_stream() -> Result<()> {
         .env("XDG_CONFIG_HOME", scratch.path().join("config"))
         .env("XDG_DATA_HOME", scratch.path().join("data"))
         .env("GIT_PEER_TEST_DIR", &network)
+        .env_remove("GIT_PEER_GIT")
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
