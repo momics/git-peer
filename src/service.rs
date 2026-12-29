@@ -189,7 +189,7 @@ impl Manager {
     fn stop(&self, unregister: bool) -> Result<()> {
         match self {
             Self::Systemd { unit } => {
-                if unit.exists() || self.state()? != "inactive" {
+                if self.state()? != "inactive" {
                     checked(Self::systemctl(&["stop", UNIT])?, "stop git-peer")?;
                 }
                 if unregister && unit.exists() {
@@ -282,14 +282,18 @@ pub async fn run(action: &str) -> Result<()> {
             } else {
                 manager.start(action == "install")?;
             }
-            let deadline = Instant::now() + READY_TIMEOUT;
+            let started = Instant::now();
             loop {
                 if let Ok((key, repos)) = readiness().await {
                     print_ready(&key, repos);
                     return Ok(());
                 }
                 let state = manager.state()?;
-                if state == "failed" || state == "inactive" || Instant::now() >= deadline {
+                let elapsed = started.elapsed();
+                if state == "failed"
+                    || (state == "inactive" && elapsed >= Duration::from_secs(1))
+                    || elapsed >= READY_TIMEOUT
+                {
                     return Err(manager.wait_error("git-peer service did not become ready"));
                 }
                 sleep(Duration::from_millis(250)).await;

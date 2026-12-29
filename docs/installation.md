@@ -73,3 +73,12 @@ service logs when available. Logs are available through
 `journalctl --user -u git-peer.service` on Linux and at
 `$XDG_DATA_HOME/git-peer/service.log` on macOS, with
 `~/.local/share` as the default data root.
+
+On macOS, the lifecycle smoke test requires Python 3 and local socket access.
+It uses a temporary home and a stubbed launchd to exercise registration, login
+startup, status, stop, and uninstall.
+
+```sh
+cargo build --locked
+tests/service-macos.sh
+```
