@@ -28,7 +28,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
-      - run: cargo +stable build --release --locked --target "${{ matrix.target }}"
+      - name: Build with neutral source paths
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+          cargo +stable build --release --locked --target "${{ matrix.target }}"
       - name: Package
         run: scripts/package.sh "target/${{ matrix.target }}/release/git-peer" "${{ matrix.target }}" dist
       - name: Test the packaged install
