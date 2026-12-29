@@ -435,7 +435,7 @@ fn edit_config() -> Result<()> {
         .arg("-c")
         .arg(editor)
         .arg("git-peer-editor")
-        .arg(config::config_path())
+        .arg(config::config_path()?)
         .stdin(Stdio::inherit())
         .status()
         .context("open configuration editor")?;
@@ -496,7 +496,7 @@ async fn run() -> Result<()> {
         Action::Repo { command } => repo(command)?,
         Action::Config {
             command: ConfigAction::Path,
-        } => println!("{}", config::config_path().display()),
+        } => println!("{}", config::config_path()?.display()),
         Action::Config {
             command: ConfigAction::Edit,
         } => edit_config()?,

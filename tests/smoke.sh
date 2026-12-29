@@ -141,9 +141,12 @@ if git -C "$root/app" show-ref --verify --quiet refs/heads/refused; then exit 1;
 alice_config=$(alice git peer config path)
 cp "$alice_config" "$root/good-config"
 printf '[invalid\n' > "$alice_config"
+expect_failure alice git peer status
+grep -q '^git peer: configuration error:' "$root/expected-error"
 expect_failure bob git ls-remote "$alice_url/app"
 cmp "$root/denied" "$root/expected-error"
 mv "$root/good-config" "$alice_config"
+alice git peer status | grep -q '^ready .* 2$'
 bob git ls-remote "$alice_url/app" >/dev/null
 
 alice git peer revoke bob app

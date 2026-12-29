@@ -52,7 +52,7 @@ impl Manager {
                     permanent: home
                         .join("Library/LaunchAgents")
                         .join(format!("{LABEL}.plist")),
-                    session: config::data_dir().join(format!("{LABEL}.plist")),
+                    session: config::data_dir()?.join(format!("{LABEL}.plist")),
                     domain: format!("gui/{}", user.trim()),
                 })
             }
@@ -129,12 +129,11 @@ impl Manager {
     fn start(&self, enable: bool) -> Result<()> {
         match self {
             Self::Systemd { unit } => {
-                if write_definition(unit, &systemd_unit)? {
-                    checked(
-                        Self::systemctl(&["daemon-reload"])?,
-                        "reload systemd user units",
-                    )?;
-                }
+                write_definition(unit, &systemd_unit)?;
+                checked(
+                    Self::systemctl(&["daemon-reload"])?,
+                    "reload systemd user units",
+                )?;
                 if enable {
                     checked(
                         Self::systemctl(&["enable", UNIT])?,
@@ -235,7 +234,7 @@ impl Manager {
             Self::Launchd { .. } => {
                 let output = Command::new("tail")
                     .args(["-n", "12"])
-                    .arg(config::data_dir().join("service.log"))
+                    .arg(config::data_dir()?.join("service.log"))
                     .output()
                     .context("read the git-peer launch agent log")?;
                 checked(output, "read the git-peer launch agent log")
@@ -253,10 +252,9 @@ impl Manager {
 
 pub async fn run(action: &str) -> Result<()> {
     if matches!(action, "start" | "status")
-        && let Ok((key, repos)) = readiness().await
+        && let Ok(state) = readiness().await
     {
-        print_ready(&key, repos);
-        return Ok(());
+        return print_ready(state);
     }
 
     let manager = Manager::new()?;
@@ -284,9 +282,8 @@ pub async fn run(action: &str) -> Result<()> {
             }
             let started = Instant::now();
             loop {
-                if let Ok((key, repos)) = readiness().await {
-                    print_ready(&key, repos);
-                    return Ok(());
+                if let Ok(state) = readiness().await {
+                    return print_ready(state);
                 }
                 let state = manager.state()?;
                 let elapsed = started.elapsed();
@@ -312,14 +309,18 @@ pub async fn run(action: &str) -> Result<()> {
     Ok(())
 }
 
-async fn readiness() -> Result<(String, usize)> {
+async fn readiness() -> Result<net::Readiness> {
     timeout(Duration::from_secs(2), net::readiness())
         .await
         .context("wait for git-peer readiness")?
 }
 
-fn print_ready(key: &str, repos: usize) {
-    println!("ready {key} {repos}");
+fn print_ready(readiness: net::Readiness) -> Result<()> {
+    match readiness {
+        net::Readiness::Ready { key, repositories } => println!("ready {key} {repositories}"),
+        net::Readiness::ConfigurationError(message) => bail!("{message}"),
+    }
+    Ok(())
 }
 
 fn checked(output: Output, action: &str) -> Result<String> {
@@ -338,9 +339,9 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-fn write_definition(path: &Path, generate: &dyn Fn() -> Result<String>) -> Result<bool> {
+fn write_definition(path: &Path, generate: &dyn Fn() -> Result<String>) -> Result<()> {
     if path.try_exists()? {
-        return Ok(false);
+        return Ok(());
     }
     let definition = generate()?;
     let dir = path.parent().context("service directory is missing")?;
@@ -350,7 +351,7 @@ fn write_definition(path: &Path, generate: &dyn Fn() -> Result<String>) -> Resul
     file.as_file().sync_all()?;
     file.persist_noclobber(path)
         .with_context(|| format!("create {}", path.display()))?;
-    Ok(true)
+    Ok(())
 }
 
 fn as_utf8(path: &Path) -> Result<&str> {
@@ -372,12 +373,8 @@ fn service_settings() -> Result<(PathBuf, [(&'static str, PathBuf); 3])> {
             entries.push(entry);
         }
     }
-    let config_dir = config::config_dir();
-    let data_dir = config::data_dir();
-    ensure!(
-        config_dir.is_absolute() && data_dir.is_absolute(),
-        "git-peer config and data paths must be absolute"
-    );
+    let config_dir = config::config_dir()?;
+    let data_dir = config::data_dir()?;
     let settings = [
         (
             "XDG_CONFIG_HOME",

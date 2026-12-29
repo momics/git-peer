@@ -4,6 +4,7 @@ use std::{
     os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -15,6 +16,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     process::Command,
     signal::unix::{SignalKind, signal},
+    sync::Semaphore,
     task::JoinSet,
     time::timeout,
 };
@@ -24,6 +26,7 @@ use crate::{Link, config};
 const ALPN: &[u8] = b"git-peer/1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PEER_REQUESTS: usize = 64;
 const REQUEST_LIMIT: usize = 8192;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const DENIED: &str = "repository unavailable or access denied";
@@ -46,6 +49,11 @@ enum Reply {
     Ready,
     Status { key: String, repositories: usize },
     Failed(String),
+}
+
+pub enum Readiness {
+    Ready { key: String, repositories: usize },
+    ConfigurationError(String),
 }
 
 struct Tunnel {
@@ -76,8 +84,8 @@ async fn write_frame<T: Serialize>(
     Ok(())
 }
 
-fn socket_path() -> PathBuf {
-    config::data_dir().join("peer.sock")
+fn socket_path() -> Result<PathBuf> {
+    Ok(config::data_dir()?.join("peer.sock"))
 }
 
 fn loopback_directory() -> Option<PathBuf> {
@@ -140,7 +148,7 @@ async fn dial(
 
 async fn connect(key: EndpointId, request: Request) -> Result<Tunnel> {
     config::ensure_data_dir()?;
-    match UnixStream::connect(socket_path()).await {
+    match UnixStream::connect(socket_path()?).await {
         Ok(mut socket) => {
             write_frame(&mut socket, &LocalRequest::Forward { key, request }).await?;
             let (recv, send) = socket.into_split();
@@ -167,13 +175,13 @@ async fn connect(key: EndpointId, request: Request) -> Result<Tunnel> {
     })
 }
 
-pub async fn readiness() -> Result<(String, usize)> {
+pub async fn readiness() -> Result<Readiness> {
     timeout(HEADER_TIMEOUT, async {
-        let mut socket = UnixStream::connect(socket_path()).await?;
+        let mut socket = UnixStream::connect(socket_path()?).await?;
         write_frame(&mut socket, &LocalRequest::Status).await?;
         match read_frame(&mut socket, RESPONSE_LIMIT).await? {
-            Reply::Status { key, repositories } => Ok((key, repositories)),
-            Reply::Failed(message) => bail!("{message}"),
+            Reply::Status { key, repositories } => Ok(Readiness::Ready { key, repositories }),
+            Reply::Failed(message) => Ok(Readiness::ConfigurationError(message)),
             _ => bail!("invalid local service response"),
         }
     })
@@ -308,6 +316,7 @@ async fn handle_peer(connection: iroh::endpoint::Connection) -> Result<()> {
             command
                 .arg("upload-pack")
                 .arg("--strict")
+                .arg("--timeout=300")
                 .arg("--")
                 .arg(git_dir)
                 .stdin(Stdio::piped())
@@ -360,7 +369,7 @@ pub async fn serve() -> Result<()> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(config::data_dir().join("serve.lock"))?;
+        .open(config::data_dir()?.join("serve.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock)
         .context("another git peer service is already running")?;
 
@@ -386,7 +395,7 @@ pub async fn serve() -> Result<()> {
         None
     };
 
-    let path = socket_path();
+    let path = socket_path()?;
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path)?,
         Ok(_) => bail!("local control path already exists and is not a socket"),
@@ -399,13 +408,19 @@ pub async fn serve() -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
 
     println!("ready {} {}", endpoint.id(), config.repos.len());
+    let peer_slots = Arc::new(Semaphore::new(MAX_PEER_REQUESTS));
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
             Some(incoming) = endpoint.accept() => {
+                let Ok(permit) = peer_slots.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
                 requests.spawn(async move {
+                    let _permit = permit;
                     let result = async {
                         let connection = timeout(HEADER_TIMEOUT, async { incoming.await }).await??;
                         handle_peer(connection).await

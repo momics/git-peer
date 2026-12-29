@@ -59,6 +59,11 @@ fi
 test "$(printf 'capabilities\n' | git-remote-git+iroh alice "$identity/app")" = connect
 
 test "$(git peer config path)" = "$XDG_CONFIG_HOME/git-peer/config.toml"
+if env -u HOME -u XDG_CONFIG_HOME git peer config path > "$test_dir/error" 2>&1; then
+    echo "Config path resolved without an absolute XDG or home directory" >&2
+    exit 1
+fi
+grep -q '^git peer: HOME must be an absolute path' "$test_dir/error"
 if git peer repo add "$test_dir/server/.git/objects"; then
     echo "A subdirectory was registered as a Git repository" >&2
     exit 1

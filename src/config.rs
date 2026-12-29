@@ -33,34 +33,37 @@ pub struct Repo {
     pub read: Vec<String>,
 }
 
-fn xdg_dir(variable: &str, fallback: &str) -> PathBuf {
-    env::var_os(variable)
+fn xdg_dir(variable: &str, fallback: &str) -> Result<PathBuf> {
+    let root = env::var_os(variable)
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .expect("HOME must be set to an absolute path when XDG directories are unset")
-                .join(fallback)
-        })
-        .join("git-peer")
+        .filter(|path| path.is_absolute());
+    let root = match root {
+        Some(root) => root,
+        None => env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .with_context(|| {
+                format!("HOME must be an absolute path when {variable} is unset or relative")
+            })?
+            .join(fallback),
+    };
+    Ok(root.join("git-peer"))
 }
 
-pub fn config_dir() -> PathBuf {
+pub fn config_dir() -> Result<PathBuf> {
     xdg_dir("XDG_CONFIG_HOME", ".config")
 }
 
-pub fn config_path() -> PathBuf {
-    config_dir().join("config.toml")
+pub fn config_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("config.toml"))
 }
 
-pub fn data_dir() -> PathBuf {
+pub fn data_dir() -> Result<PathBuf> {
     xdg_dir("XDG_DATA_HOME", ".local/share")
 }
 
 pub fn ensure_data_dir() -> Result<PathBuf> {
-    let dir = data_dir();
+    let dir = data_dir()?;
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -127,7 +130,7 @@ impl Config {
 }
 
 pub fn load() -> Result<Config> {
-    let path = config_path();
+    let path = config_path()?;
     let contents = match fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
@@ -157,12 +160,12 @@ fn lock(dir: &Path, name: &str) -> Result<File> {
 }
 
 pub fn update(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
-    let dir = config_dir();
+    let dir = config_dir()?;
     let _lock = lock(&dir, "config.lock")?;
     let mut config = load()?;
     change(&mut config)?;
     config.validate()?;
-    let path = config_path();
+    let path = config_path()?;
     let mut file = NamedTempFile::new_in(&dir)?;
     file.write_all(toml::to_string_pretty(&config)?.as_bytes())?;
     file.as_file().sync_all()?;
@@ -172,9 +175,9 @@ pub fn update(change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
 }
 
 pub fn ensure_config_file() -> Result<()> {
-    let dir = config_dir();
+    let dir = config_dir()?;
     let _lock = lock(&dir, "config.lock")?;
-    let path = config_path();
+    let path = config_path()?;
     let mut file = NamedTempFile::new_in(&dir)?;
     file.write_all(toml::to_string_pretty(&Config::default())?.as_bytes())?;
     file.as_file().sync_all()?;
