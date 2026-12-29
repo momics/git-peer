@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+      - run: cargo +stable build --release --locked --target "${{ matrix.target }}"
+      - name: Package
+        run: scripts/package.sh "target/${{ matrix.target }}/release/git-peer" "${{ matrix.target }}" dist
+      - name: Test the packaged install
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          archive="git-peer-${{ matrix.target }}"
+          tar -xzf "dist/$archive.tar.gz" -C "$stage"
+          export HOME="$stage/home"
+          unset XDG_CONFIG_HOME XDG_DATA_HOME
+          export PATH="$HOME/.local/bin:$PATH"
+          "$stage/$archive/install.sh"
+          identity=$(git peer id)
+          printf '%s\n' "$identity" | grep -q '^git+iroh://'
+          test "$(command -v git-remote-git+iroh)" = "$HOME/.local/bin/git-remote-git+iroh"
+          helper_name=$(printf 'capabilities\n' | git-remote-git+iroh origin "${identity%%\?*}/app")
+          test "$helper_name" = "connect"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: git-peer-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/*.tar.gz --repo "${{ github.repository }}" --verify-tag --generate-notes
