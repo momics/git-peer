@@ -10,7 +10,8 @@ use anyhow::{Context, Result, bail, ensure};
 use tempfile::NamedTempFile;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::{config, net};
+use crate::diagnostics::Diagnostic;
+use crate::{config, net, ui};
 
 const UNIT: &str = "git-peer.service";
 const LABEL: &str = "org.git-peer.service";
@@ -116,6 +117,9 @@ impl Manager {
                 if state == Some("running") {
                     return Ok("active".into());
                 }
+                if matches!(state, Some("spawn scheduled" | "starting")) {
+                    return Ok("activating".into());
+                }
                 let failure = description.lines().any(|line| {
                     line.trim()
                         .strip_prefix("last exit code = ")
@@ -124,6 +128,61 @@ impl Manager {
                 });
                 Ok(if failure { "failed" } else { "inactive" }.into())
             }
+        }
+    }
+
+    fn autostart(&self) -> &'static str {
+        match self {
+            Self::Systemd { .. } => {
+                let Ok(output) = Self::systemctl(&["is-enabled", UNIT]) else {
+                    return "unknown";
+                };
+                match String::from_utf8_lossy(&output.stdout).trim() {
+                    "enabled" => "enabled",
+                    "enabled-runtime" | "disabled" | "static" | "masked" | "not-found" => {
+                        "disabled"
+                    }
+                    _ => "unknown",
+                }
+            }
+            Self::Launchd {
+                domain, permanent, ..
+            } => {
+                let Ok(output) = Self::launchctl(&["print-disabled", domain]) else {
+                    return "unknown";
+                };
+                if !output.status.success() {
+                    return "unknown";
+                }
+                match permanent.try_exists() {
+                    Ok(false) => "disabled",
+                    Ok(true) => {
+                        let disabled =
+                            String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                                line.trim()
+                                    .strip_prefix(&format!("\"{LABEL}\" => "))
+                                    .is_some_and(|value| matches!(value, "disabled" | "true"))
+                            });
+                        if disabled { "disabled" } else { "enabled" }
+                    }
+                    Err(_) => "unknown",
+                }
+            }
+        }
+    }
+
+    fn log_hint(&self) -> String {
+        match self {
+            Self::Systemd { .. } => format!("journalctl --user -u {UNIT}"),
+            Self::Launchd { .. } => config::data_dir()
+                .ok()
+                .map(|dir| {
+                    format!(
+                        "tail -n 40 {}",
+                        ui::shell_quote(&dir.join("service.log").to_string_lossy())
+                    )
+                })
+                .unwrap_or_else(|| "git peer config path".into()),
         }
     }
 
@@ -309,11 +368,256 @@ impl Manager {
     }
 }
 
-pub async fn run(action: &str) -> Result<()> {
+pub fn autostart_state() -> &'static str {
+    Manager::new().map_or("unknown", |manager| manager.autostart())
+}
+
+#[derive(serde::Serialize)]
+pub struct Status {
+    pub state: &'static str,
+    pub ready: bool,
+    pub managed: Option<bool>,
+    pub autostart: &'static str,
+    pub public_key: Option<String>,
+}
+
+pub async fn local_status() -> Status {
+    let manager = Manager::new().ok();
+    let manager_state = manager.as_ref().and_then(|manager| manager.state().ok());
+    let listener = listener_status().await.ok();
+    let ready = matches!(listener, Some((_, net::Readiness::Ready { .. })));
+    let managed = listener
+        .as_ref()
+        .and_then(|(pid, _)| *pid)
+        .zip(manager.as_ref())
+        .and_then(|(pid, manager)| manager.managed_executable(pid).ok())
+        .map(|program| program.is_some());
+    let state = match (&listener, manager_state.as_deref()) {
+        (Some((_, net::Readiness::ConfigurationError(_))), _) => "configuration_error",
+        (_, _) if ready => "running",
+        (_, Some("failed")) => "failed",
+        (_, Some("activating")) => "starting",
+        (_, Some("active")) => "not_ready",
+        (_, Some("inactive")) => "stopped",
+        (_, _) => "unknown",
+    };
+    Status {
+        state,
+        ready,
+        managed,
+        autostart: manager.as_ref().map_or("unknown", Manager::autostart),
+        public_key: match listener {
+            Some((_, net::Readiness::Ready { key, .. })) => Some(key),
+            _ => None,
+        },
+    }
+}
+
+pub async fn status_json() -> Result<()> {
+    let Status {
+        state,
+        ready,
+        managed,
+        autostart,
+        public_key,
+    } = local_status().await;
+    let config = config::load()?;
+    let key = match public_key {
+        Some(key) => Some(key),
+        None => config::existing_secret()?.map(|key| key.public().to_string()),
+    };
+    let repositories = config
+        .repos
+        .iter()
+        .map(|(name, repo)| {
+            let state = match ui::repo_state(repo) {
+                ui::RepoState::Available => "available",
+                ui::RepoState::Unpinned => "unpinned",
+                ui::RepoState::Unavailable => "unavailable",
+            };
+            serde_json::json!({"name": name, "state": state, "readers": repo.read.len()})
+        })
+        .collect::<Vec<_>>();
+    println!(
+        "{}",
+        serde_json::json!({
+            "state": state,
+            "ready": ready,
+            "managed": managed,
+            "autostart": autostart,
+            "identity": config.identity.name,
+            "public_key": key,
+            "repositories": repositories,
+            "peers": config.peers.len(),
+        })
+    );
+    Ok(())
+}
+
+pub async fn status_interactive() -> Result<()> {
+    let manager = Manager::new().ok();
+    let state = manager.as_ref().and_then(|manager| manager.state().ok());
+    let listener = listener_status().await.ok();
+    let ready = matches!(listener, Some((_, net::Readiness::Ready { .. })));
+    let foreground = ready && state.as_deref() == Some("inactive");
+    let managed = listener
+        .as_ref()
+        .and_then(|(pid, _)| *pid)
+        .zip(manager.as_ref())
+        .is_some_and(|(pid, manager)| {
+            manager
+                .managed_executable(pid)
+                .is_ok_and(|program| program.is_some())
+        });
+    let label = match (&listener, state.as_deref()) {
+        (Some((_, net::Readiness::ConfigurationError(_))), _) => {
+            "Running · configuration needs attention"
+        }
+        (_, _) if managed && ready => "Running · managed service",
+        (_, _) if foreground => "Running · foreground listener",
+        (_, _) if ready => "Running · local listener",
+        (_, Some("failed")) => "Service failed",
+        (_, Some("activating")) => "Service starting",
+        (_, Some("active")) => "Service running · listener unavailable",
+        (_, Some("inactive")) => "Stopped",
+        (_, _) => "Service state unavailable",
+    };
+    ui::status_heading(label, ready);
+    let config = config::load()?;
+    if matches!(listener, Some((_, net::Readiness::ConfigurationError(_)))) {
+        let path = config::config_path()?;
+        return Err(Diagnostic::new(format!(
+            "The listener could not load {}.",
+            ui::display_path(&path)
+        ))
+        .hint("git peer config edit")
+        .into());
+    }
+    println!();
+    if config.repos.is_empty() {
+        println!("You're not sharing any repositories yet.\n");
+    }
+    if let Some(name) = config.identity.name.as_deref() {
+        println!("  Identity       {}", ui::escaped(name));
+    }
+    if let Some((_, net::Readiness::Ready { key, .. })) = listener {
+        println!("  Public key     {}", ui::short_key(&key));
+    }
+    println!(
+        "  Autostart      {}",
+        manager.as_ref().map_or("unknown", Manager::autostart),
+    );
+    println!("  Peers          {} saved", config.peers.len());
+
+    let mut available = 0;
+    let mut sharing = 0;
+    let mut attention = None;
+    let mut rows = Vec::new();
+    for (name, repo) in &config.repos {
+        let repos_state = ui::repo_state(repo);
+        let label = match repos_state {
+            ui::RepoState::Unpinned => {
+                attention.get_or_insert((name, repo, true));
+                "needs confirmation"
+            }
+            ui::RepoState::Unavailable => {
+                attention.get_or_insert((name, repo, false));
+                "unavailable"
+            }
+            ui::RepoState::Available => {
+                available += 1;
+                if repo.read.is_empty() {
+                    "no readers"
+                } else if ready {
+                    sharing += 1;
+                    "sharing"
+                } else {
+                    "listener unavailable"
+                }
+            }
+        };
+        rows.push([ui::escaped(name), ui::readers(&config, repo), label.into()]);
+    }
+    println!(
+        "  Repositories   {available} available, {} needs attention",
+        config.repos.len() - available
+    );
+    if !rows.is_empty() {
+        println!();
+        ui::table(["REPOSITORY", "READERS", "STATE"], &rows);
+    }
+    println!();
+    match (state.as_deref(), ready, manager.as_ref()) {
+        (Some("failed" | "active" | "activating"), false, Some(manager)) => {
+            println!("Check the local service log.");
+            ui::command(&manager.log_hint());
+        }
+        (Some("inactive"), false, _) => {
+            println!("Start the background listener or serve in the foreground.");
+            ui::command("git peer start");
+            ui::command("git peer serve");
+        }
+        (_, false, _) => {
+            println!("The service manager is unavailable. You can serve in the foreground.");
+            ui::command("git peer serve");
+        }
+        (_, true, _) if rows.is_empty() => {
+            println!("Register a checkout to get started.");
+            ui::command(&ui::repo_add_command());
+        }
+        (_, true, _) if attention.is_some() => {
+            if let Some((name, repo, true)) = attention {
+                println!(
+                    "Verify the checkout at {} before confirming {}.",
+                    ui::display_path(&repo.path),
+                    ui::escaped(name)
+                );
+                ui::command("git peer repo list");
+                ui::command(&format!("git peer repo pin {}", ui::shell_quote(name)));
+            } else if let Some((name, repo, false)) = attention {
+                println!(
+                    "Inspect the registered checkout for {} at {}.",
+                    ui::escaped(name),
+                    ui::display_path(&repo.path)
+                );
+                ui::command("git peer repo list");
+            }
+        }
+        (_, true, _) if sharing == 0 => {
+            println!(
+                "Nobody has read access. Ask a teammate for their git peer id link, then grant access."
+            );
+            if let Some(name) = config.repos.keys().next() {
+                ui::command(&format!(
+                    "git peer admit '<peer-link>' {}",
+                    ui::shell_quote(name)
+                ));
+            }
+        }
+        _ => println!("The listener is ready for authorized readers on this machine."),
+    }
+    Ok(())
+}
+
+pub async fn stop_interactive(quiet: bool) -> Result<()> {
+    let manager = Manager::new()?;
+    let _lock = manager.lock()?;
+    manager.stop(false)?;
+    if listener_status().await.is_ok() {
+        println!(
+            "The foreground listener is still running. Press Ctrl-C in its terminal to stop it."
+        );
+    } else if !quiet {
+        println!("Background service stopped.");
+    }
+    Ok(())
+}
+
+pub async fn run(action: &str, quiet: bool) -> Result<()> {
     if matches!(action, "start" | "status")
         && let Ok(state) = readiness().await
     {
-        return print_ready(state);
+        return print_ready(state, quiet && action != "status");
     }
 
     let manager = Manager::new()?;
@@ -339,10 +643,13 @@ pub async fn run(action: &str) -> Result<()> {
             } else {
                 manager.start(action == "install")?;
             }
-            return print_ready(wait_ready(&manager, None).await?);
+            return print_ready(wait_ready(&manager, None).await?, quiet);
         }
         "stop" | "uninstall" => {
             manager.stop(action == "uninstall")?;
+            if quiet {
+                return Ok(());
+            }
             if action == "uninstall" {
                 println!("unregistered");
             } else {
@@ -407,7 +714,7 @@ async fn restart_installed_service(executable: &Path) -> Result<()> {
         return Ok(());
     }
     manager.restart()?;
-    print_ready(wait_ready(&manager, Some(listener)).await?)
+    print_ready(wait_ready(&manager, Some(listener)).await?, false)
 }
 
 async fn listener_status() -> Result<(Option<u32>, net::Readiness)> {
@@ -449,9 +756,12 @@ async fn readiness() -> Result<net::Readiness> {
         .context("wait for git-peer readiness")?
 }
 
-fn print_ready(readiness: net::Readiness) -> Result<()> {
+fn print_ready(readiness: net::Readiness, quiet: bool) -> Result<()> {
     match readiness {
-        net::Readiness::Ready { key, repositories } => println!("ready {key} {repositories}"),
+        net::Readiness::Ready { key, repositories } if !quiet => {
+            println!("ready {key} {repositories}")
+        }
+        net::Readiness::Ready { .. } => {}
         net::Readiness::ConfigurationError(message) => bail!("{message}"),
     }
     Ok(())

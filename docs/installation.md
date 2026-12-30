@@ -12,7 +12,7 @@ Run the [one-line installer](../README.md#install) or download [the script](../s
 To install a specific release, set `version` to an existing release tag.
 
 ```sh
-version=v0.1.2
+version=v0.2.0
 curl -fsSLo download.sh "https://raw.githubusercontent.com/momics/git-peer/$version/scripts/download.sh"
 sh download.sh "$version"
 ```
@@ -32,6 +32,8 @@ git peer upgrade
 ```
 
 The first command reports the installed and latest stable versions without installing anything. The second downloads a newer release for your platform, checks its SHA-256 checksum and replaces the installed executable in place. It keeps the Git helper link, identity, configuration, repositories and grants. Running it again when up to date leaves everything alone.
+
+Upgrading from v0.1.2 to v0.2.0 installs the [local browser UI](web-ui.md) with the CLI. Start it with `git peer ui` when you want a browser session. To keep a CLI-only installation, [rebuild from source with default features disabled](#build-from-source) when updating.
 
 For GitHub build attestation verification, use `git peer upgrade --verify` with an authenticated GitHub CLI. A failed verification stops the update.
 
@@ -91,6 +93,13 @@ cd git-peer
 ./scripts/install.sh
 ```
 
+The source installer builds with the local browser UI by default. To install a CLI-only build, compile it with default features disabled and pass the binary to the installer.
+
+```sh
+cargo build --release --locked --no-default-features
+./scripts/install.sh ./target/release/git-peer
+```
+
 Both methods install `git-peer` and the `git-remote-git+iroh` symlink in
 `~/.local/bin`. Set `GIT_PEER_BIN_DIR` to an absolute directory to use another
 location. Add the chosen directory to your shell's `PATH`. For the default
@@ -115,6 +124,8 @@ git peer start      # background for this session
 git peer status     # ready with endpoint key and repo count, or stopped
 git peer stop       # stop the background listener
 ```
+
+The sharing service never starts the browser UI. Open it separately with `git peer ui`.
 
 To start serving immediately and also start at future logins, run
 `git peer install`. `git peer stop` stops the current listener and preserves the

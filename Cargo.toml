@@ -1,12 +1,20 @@
 [package]
 name = "git-peer"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Fetch Git repositories directly from teammates over iroh"
 publish = false
 
+[features]
+default = ["web-ui"]
+web-ui = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rand"]
+
 [dependencies]
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+rand = { version = "0.10", optional = true }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
@@ -24,3 +32,9 @@ debug = 0
 
 [profile.test]
 debug = 0
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"

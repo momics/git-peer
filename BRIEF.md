@@ -2,6 +2,10 @@
 
 Fetch directly from teammates over iroh. One endpoint serves many repositories. Each developer decides what lands on their branches.
 
+## Scope
+
+Keep daily work in Git. Use Git Peer for identity, sharing, permissions and service management. On the host, show recent authenticated devices and confirmed ref updates. Leave commit history, diffs and integration to Git. Keep local CI and graphical controls outside this iteration.
+
 ## Install and run
 
 Ship both Git entry points together on PATH. Document a clean install from source and provide prebuilt release archives. Verify `git peer id` and helper discovery on a clean machine.
@@ -61,7 +65,7 @@ Bob can also start with Alice’s identity link. `git peer add 'git+iroh://<alic
 
 Use Rust, iroh, Tokio, clap and system Git. Install one executable as `git-peer` and `git-remote-git+iroh`. Run one foreground service for all registered repositories. Reuse its endpoint for outgoing requests when running. Fetch must also work without starting a public service.
 
-Bridge Git’s remote helper connect operation to `git upload-pack` over an authenticated iroh stream. Reject pushes at both ends. Configure peer remotes to fetch heads into `refs/remotes/<label>/*` with automatic tags disabled. Leave integration to Git.
+Bridge Git’s remote helper connect operation to `git upload-pack` over an authenticated iroh stream. Default to read-only access. Negotiate the first push from an explicit host grant. Remember its destination per remote and require confirmation for changes. Keep submissions under the sender’s reserved remote-tracking prefix and hide them from project fetches. Allow senders to fetch their own submissions. Direct writes require a verified bare repository without worktrees. Let Git enforce the host’s receive policy and run its hooks. Configure peer remotes to fetch heads into `refs/remotes/<label>/*` with automatic tags disabled. Leave integration to Git.
 
 ## Acceptance test
 

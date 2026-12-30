@@ -54,6 +54,7 @@ jobs:
           unset XDG_CONFIG_HOME XDG_DATA_HOME
           export PATH="$HOME/.local/bin:$PATH"
           "$stage/$archive/install.sh"
+          git peer ui --help >/dev/null
           identity=$(git peer id)
           printf '%s\n' "$identity" | grep -q '^git+iroh://'
           test "$(command -v git-remote-git+iroh)" = "$HOME/.local/bin/git-remote-git+iroh"

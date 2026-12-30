@@ -66,27 +66,48 @@ fn binary_version(executable: &Path) -> Result<[u64; 3]> {
         .context("unexpected git peer version output")
 }
 
-pub async fn run(check: bool, verify: bool) -> Result<()> {
-    let running = (!check).then(env::current_exe);
+#[derive(serde::Serialize)]
+pub struct UpgradeCheck {
+    pub current: &'static str,
+    pub latest: String,
+    pub available: bool,
+}
+
+pub fn check_latest() -> Result<UpgradeCheck> {
     let release = latest_release()?;
     let latest = release
         .tag_name
         .strip_prefix('v')
         .and_then(version_parts)
         .context("latest release must have a stable vX.Y.Z tag")?;
-    let current_text = env!("CARGO_PKG_VERSION");
-    let current = version_parts(current_text).context("current version must be X.Y.Z")?;
-    if latest <= current {
+    let current = env!("CARGO_PKG_VERSION");
+    let version = version_parts(current).context("current version must be X.Y.Z")?;
+    Ok(UpgradeCheck {
+        current,
+        latest: release.tag_name,
+        available: latest > version,
+    })
+}
+
+pub async fn run(check: bool, verify: bool) -> Result<()> {
+    let running = (!check).then(env::current_exe);
+    let status = check_latest()?;
+    let current_text = status.current;
+    if !status.available {
         println!(
             "No upgrade available. Installed version is {current_text}. Latest release is {}.",
-            release.tag_name
+            status.latest
         );
         return Ok(());
     }
     if check {
-        println!("Upgrade available: {current_text} → {}", release.tag_name);
+        println!("Upgrade available: {current_text} → {}", status.latest);
         return Ok(());
     }
+    let release = Release {
+        tag_name: status.latest,
+    };
+    let latest = version_parts(&release.tag_name[1..]).context("invalid latest version")?;
 
     let executable = running
         .context("missing installation path")??
@@ -143,6 +164,17 @@ pub async fn run(check: bool, verify: bool) -> Result<()> {
         binary_version(&stage)? == latest,
         "downloaded binary version does not match the release tag"
     );
+    if cfg!(feature = "web-ui") {
+        ensure!(
+            Command::new(&stage)
+                .args(["ui", "--help"])
+                .output()
+                .context("check local UI support in the downloaded binary")?
+                .status
+                .success(),
+            "downloaded binary lacks local UI support"
+        );
+    }
     stage
         .persist(&executable)
         .context("replace installed git-peer")?;
