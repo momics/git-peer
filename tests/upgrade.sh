@@ -4,10 +4,11 @@ set -eu
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 binary=${1:-"$project/target/debug/git-peer"}
 scratch=$(mktemp -d /tmp/git-peer-upgrade.XXXXXX)
+old_pid=
+new_pid=
 cleanup() {
-    for pid_file in "$scratch/new.pid" "$scratch/old.pid"; do
-        if [ -f "$pid_file" ]; then
-            pid=$(cat "$pid_file")
+    for pid in "$new_pid" "$old_pid"; do
+        if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || :
             wait "$pid" 2>/dev/null || :
         fi
@@ -28,6 +29,10 @@ export FIXTURE="$scratch"
 export INSTALLED="$GIT_PEER_BIN_DIR/git-peer"
 export NEXT_VERSION=99.0.0
 cp "$INSTALLED" "$scratch/original"
+has_ui=0
+if git peer ui --help >/dev/null 2>&1; then
+    has_ui=1
+fi
 current=$(git peer --version)
 current=${current##* }
 identity=$(git peer id)
@@ -120,11 +125,15 @@ printf 'Offline test fixture\n' > "$bundle/LICENSE"
 
 stage_release() {
     candidate_version=$1
+    candidate_has_ui=${2:-1}
     cat > "$bundle/git-peer" <<PAYLOAD
 #!/bin/sh
 if [ "\${1:-}" = --version ]; then
     printf '%s\\n' 'git peer $candidate_version'
     exit 0
+fi
+if [ "\${1:-}" = ui ] && [ "$candidate_has_ui" = 0 ]; then
+    exit 2
 fi
 if [ "\${1:-}" = serve ]; then
     printf '%s\\n' "\$\$" > "\$FIXTURE/replacement-started"
@@ -162,6 +171,11 @@ reject_upgrade 'checksum verification failed'
 stage_release "$current"
 reject_upgrade 'downloaded binary version does not match'
 
+if [ "$has_ui" = 1 ]; then
+    stage_release "$NEXT_VERSION" 0
+    reject_upgrade 'downloaded binary lacks local UI support'
+fi
+
 stage_release "$NEXT_VERSION"
 export GH_VERIFY_FAIL=1
 reject_upgrade "release download failed" --verify
@@ -198,8 +212,7 @@ case "$*" in
             test "$attempts" -lt 50
             sleep 0.1
         done
-        "$INSTALLED" serve </dev/null > "$FIXTURE/new-listener.log" 2>&1 &
-        printf '%s\n' "$!" > "$FIXTURE/new.pid"
+        mv "$FIXTURE/next.pid" "$FIXTURE/new.pid"
         ;;
     *) exit 92 ;;
 esac
@@ -217,6 +230,13 @@ MOCK
         fi
         sleep 0.1
     done
+    # Keep both listeners as children of this test so cleanup can await shutdown.
+    (
+        while [ ! -f "$scratch/new.pid" ]; do sleep 0.1; done
+        exec "$INSTALLED" serve
+    ) </dev/null > "$scratch/new-listener.log" 2>&1 &
+    new_pid=$!
+    printf '%s\n' "$new_pid" > "$scratch/next.pid"
 fi
 
 if ! git peer upgrade --verify > "$scratch/upgrade.log"; then
@@ -231,6 +251,7 @@ if [ "$(uname -s)" = Linux ]; then
     cmp "$scratch/new.pid" "$scratch/replacement-started"
     grep -Fxq "ready ${identity#git+iroh://} 1" "$scratch/upgrade.log"
     wait "$old_pid"
+    old_pid=
     rm "$scratch/old.pid"
 fi
 test "$(wc -l < "$scratch/gh.log" | tr -d ' ')" = 2
@@ -239,6 +260,9 @@ cmp "$secret" "$scratch/identity.key"
 cmp "$policy" "$scratch/config.toml"
 test "$(git peer --version)" = "git peer $NEXT_VERSION"
 test "$(git peer id)" = "$identity"
+if [ "$has_ui" = 1 ]; then
+    git peer ui --help >/dev/null
+fi
 test "$(readlink "$GIT_PEER_BIN_DIR/git-remote-git+iroh")" = git-peer
 test ! -e "$scratch/install-executed"
 printf '%s\n' 'Offline upgrade smoke test passed'

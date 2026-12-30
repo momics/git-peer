@@ -32,7 +32,17 @@ jobs:
       - run: cargo +stable test --locked
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: sh tests/cli.sh
+      - run: sh tests/doctor-completions.sh
       - run: sh tests/upgrade.sh
       - run: sh tests/smoke.sh
+      - run: python3 tests/terminal.py
+      - run: python3 tests/activity.py
+      - run: sh tests/push-policy.sh
+      - run: sh tests/push.sh
       - if: runner.os == 'macOS'
         run: tests/service-macos.sh
+      - run: python3 tests/web-ui.py
+      - name: Check CLI-only builds
+        run: |
+          cargo +stable test --locked --no-default-features
+          cargo +stable clippy --locked --no-default-features --all-targets -- -D warnings
